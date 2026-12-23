@@ -23,6 +23,7 @@ mod scrollbar;
 mod settings;
 mod shared;
 mod sys;
+mod text;
 mod uitext;
 mod widgets;
 

@@ -68,6 +68,11 @@ impl Face {
         self.index
     }
 
+    /// The file's own [`Arc`], for a shaper to keep without a copy.
+    pub fn shared(&self) -> Arc<dyn AsRef<[u8]> + Send + Sync> {
+        self.data.clone()
+    }
+
     /// Whether the face has an outline for `c`.
     pub fn has(&self, c: char) -> bool {
         has_outline(self.data(), self.index, c)
