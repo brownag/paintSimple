@@ -141,7 +141,6 @@ fn palette_formats_reduce_many_colours_to_their_size() {
 }
 
 #[test]
-#[ignore = "PNG, JPEG, GIF and TIFF arrive in milestone 2"]
 fn jpeg_stays_close() {
     for (w, h) in SIZES {
         for img in [smooth(w, h), few(w, h, 1)] {
@@ -166,7 +165,6 @@ fn px1(c: u32) -> Pixels {
 }
 
 #[test]
-#[ignore = "PNG, JPEG, GIF and TIFF arrive in milestone 2"]
 fn png_is_indexed_when_few_colours() {
     let img = few_with_holes(64, 64);
     let indexed = encode_bytes(SaveFormat::Png, &img).unwrap();
@@ -178,7 +176,6 @@ fn png_is_indexed_when_few_colours() {
 }
 
 #[test]
-#[ignore = "PNG, JPEG, GIF and TIFF arrive in milestone 2"]
 fn icons_shrink_to_256_and_cursors_have_a_hot_spot() {
     let big = translucent(600, 30);
     let got = round_trip(SaveFormat::Ico, &big);
@@ -204,7 +201,6 @@ fn reading_clears_hidden_colour_and_measures_translucency() {
 
 /// The clipboard's "PNG": what Copy puts there, Paste reads back.
 #[test]
-#[ignore = "PNG, JPEG, GIF and TIFF arrive in milestone 2"]
 fn clipboard_png() {
     let img = translucent(5, 4);
     let png = encode_png_bytes(&img).unwrap();
@@ -230,7 +226,6 @@ impl Drop for Folder {
 }
 
 #[test]
-#[ignore = "PNG, JPEG, GIF and TIFF arrive in milestone 2"]
 fn files_and_messages() {
     let dir = Folder::new("files");
     let path = dir.0.join("picture.png");
@@ -256,7 +251,6 @@ fn files_and_messages() {
 }
 
 #[test]
-#[ignore = "PNG, JPEG, GIF and TIFF arrive in milestone 2"]
 fn content_decides_over_extension() {
     let dir = Folder::new("content");
     let img = few(4, 3, 3);
@@ -288,7 +282,6 @@ fn icon_family(parts: &[Vec<u8>]) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "PNG, JPEG, GIF and TIFF arrive in milestone 2"]
 fn icons_open_their_largest_image() {
     let small = encode_bytes(SaveFormat::Ico, &few(16, 16, 2)).unwrap();
     let large = encode_bytes(SaveFormat::Ico, &few(48, 48, 3)).unwrap();
@@ -400,6 +393,190 @@ fn open_types_list_everything_once() {
 /// (ImageMagick's decoding, made with `magick "<file>[0]" -colorspace
 /// sRGB -alpha on -depth 8 "PAM:<file>.ref.pam"`), decodes the file and
 /// prints the largest difference from the reference. `cargo test -p
+/// A JPEG of `width` x `height` samples in `colour`'s layout.
+fn jpeg_of(data: &[u8], width: u16, height: u16, colour: jpeg_encoder::ColorType, progressive: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut encoder = jpeg_encoder::Encoder::new(&mut out, 92);
+    encoder.set_progressive(progressive);
+    encoder.encode(data, width, height, colour).unwrap();
+    out
+}
+
+/// A PNG of the samples `data`, with an eXIf chunk before or after them.
+fn png_of(
+    data: &[u8],
+    (w, h): (u32, u32),
+    colour: png::ColorType,
+    depth: png::BitDepth,
+    exif: Option<(&[u8], bool)>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, w, h);
+    encoder.set_color(colour);
+    encoder.set_depth(depth);
+    let mut writer = encoder.write_header().unwrap();
+    if let Some((block, false)) = exif {
+        writer.write_chunk(png::chunk::eXIf, block).unwrap();
+    }
+    writer.write_image_data(data).unwrap();
+    if let Some((block, true)) = exif {
+        writer.write_chunk(png::chunk::eXIf, block).unwrap();
+    }
+    writer.finish().unwrap();
+    out
+}
+
+/// An EXIF block whose one entry is the orientation.
+fn exif_block(orientation: u16, big: bool, prefix: bool) -> Vec<u8> {
+    let short = |v: u16| if big { v.to_be_bytes() } else { v.to_le_bytes() };
+    let long = |v: u32| if big { v.to_be_bytes() } else { v.to_le_bytes() };
+    let mut b = if prefix { b"Exif\0\0".to_vec() } else { Vec::new() };
+    b.extend_from_slice(if big { b"MM" } else { b"II" });
+    b.extend(short(42));
+    b.extend(long(8));
+    b.extend(short(1));
+    b.extend(short(274));
+    b.extend(short(3));
+    b.extend(long(1));
+    b.extend(short(orientation));
+    b.extend([0; 6]);
+    b
+}
+
+/// `jpeg` with `segment` put in at byte `at`.
+fn spliced(jpeg: &[u8], at: usize, segment: &[u8]) -> Vec<u8> {
+    [&jpeg[..at], segment, &jpeg[at..]].concat()
+}
+
+#[test]
+fn exif_orientation_is_applied_to_jpeg_and_png() {
+    let samples: Vec<u8> = (0..16 * 8 * 3).map(|i| (i * 5 % 256) as u8).collect();
+    let rgb = jpeg_encoder::ColorType::Rgb;
+    let jpeg = jpeg_of(&samples, 16, 8, rgb, false);
+    let png = |exif: Option<(Vec<u8>, bool)>| {
+        let exif = exif.as_ref().map(|(block, after)| (block.as_slice(), *after));
+        png_of(&samples, (16, 8), png::ColorType::Rgb, png::BitDepth::Eight, exif)
+    };
+    let (plain_jpeg, plain_png) = (decode_bytes(&jpeg).unwrap().image, decode_bytes(&png(None)).unwrap().image);
+    for n in 1..=8 {
+        for (big, flag) in [(false, false), (false, true), (true, false), (true, true)] {
+            let block = exif_block(n, big, flag);
+            assert_eq!(exif::orientation(&block), Some(u32::from(n)));
+            // In a JPEG the block is an APP1 segment, always prefixed.
+            let block_in_jpeg = exif_block(n, big, true);
+            let mut app1 = vec![0xFF, 0xE1];
+            app1.extend((block_in_jpeg.len() as u16 + 2).to_be_bytes());
+            app1.extend(block_in_jpeg);
+            let got = decode_bytes(&spliced(&jpeg, 2, &app1)).unwrap().image;
+            assert_eq!(got, util::orient(plain_jpeg.clone(), u32::from(n)).unwrap(), "JPEG {n} {big}");
+            // `flag` puts the PNG's chunk after the pixels.
+            let got = decode_bytes(&png(Some((exif_block(n, big, false), flag)))).unwrap().image;
+            assert_eq!(got, util::orient(plain_png.clone(), u32::from(n)).unwrap(), "PNG {n} {big} {flag}");
+        }
+    }
+}
+
+#[test]
+fn damaged_exif_has_no_orientation() {
+    let block = exif_block(6, false, true);
+    // Every cut before the entry's end.
+    for cut in 0..block.len() - 6 {
+        assert_eq!(exif::orientation(&block[..cut]), None, "cut at {cut}");
+    }
+    let mut far = exif_block(6, false, false);
+    far[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(exif::orientation(&far), None);
+}
+
+#[test]
+fn pictures_cut_short_are_refused() {
+    let samples: Vec<u8> = (0..64 * 48 * 3).map(|i| (i * 37 % 251) as u8).collect();
+    let rgb = jpeg_encoder::ColorType::Rgb;
+    let png = png_of(&samples, (64, 48), png::ColorType::Rgb, png::BitDepth::Eight, None);
+    let baseline = jpeg_of(&samples, 64, 48, rgb, false);
+    let progressive = jpeg_of(&samples, 64, 48, rgb, true);
+    // Stray bytes too: a damaged header must not excuse a missing end.
+    let malformed = spliced(&baseline, 20, &[0; 8]);
+    for file in [png, baseline, progressive, malformed] {
+        for cut in [4, 20, file.len() / 4, file.len() / 2, file.len() * 3 / 4] {
+            assert_eq!(decode_bytes(&file[..cut]).unwrap_err(), NOT_A_PICTURE, "cut at {cut} of {}", file.len());
+        }
+    }
+}
+
+/// Strict decoding refuses bytes between the segments; the retry does not.
+#[test]
+fn a_complete_but_malformed_jpeg_opens() {
+    let jpeg = jpeg_of(&[200; 8 * 8], 8, 8, jpeg_encoder::ColorType::Luma, false);
+    // After the SOI and the 18 bytes of the APP0 segment.
+    assert_eq!(jpeg[20], 0xFF);
+    let got = decode_bytes(&spliced(&jpeg, 20, &[0; 8])).unwrap().image;
+    assert_eq!(got, decode_bytes(&jpeg).unwrap().image);
+}
+
+#[test]
+fn sizes_over_the_cap_are_refused() {
+    let too_large = "This picture is too large to open.";
+    let mut png = Vec::new();
+    drop(png::Encoder::new(&mut png, 100_000, 100_000).write_header().unwrap());
+    assert_eq!(decode_bytes(&png).unwrap_err(), too_large);
+    let mut jpeg = jpeg_of(&[0; 8 * 8], 8, 8, jpeg_encoder::ColorType::Luma, false);
+    let frame = jpeg.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+    jpeg[frame + 5..frame + 9].fill(0xFF);
+    assert_eq!(decode_bytes(&jpeg).unwrap_err(), too_large);
+}
+
+#[test]
+fn jpeg_colour_layouts_decode() {
+    use jpeg_encoder::ColorType::{Cmyk, CmykAsYcck, Luma, Rgb};
+    let check = |colour, sample: &[u8], want: u32| {
+        for progressive in [false, true] {
+            let got = decode_bytes(&jpeg_of(&sample.repeat(8 * 8), 8, 8, colour, progressive)).unwrap().image;
+            assert_eq!((got.width, got.height), (8, 8));
+            let (worst, _) = difference(&got, &image(8, 8, |_, _| want));
+            assert!(worst <= 4, "{colour:?} {progressive}: {:#010x}", got.pixels[0]);
+        }
+    };
+    check(Luma, &[90], 0xFF5A_5A5A);
+    check(Rgb, &[200, 100, 50], 0xFFC8_6432);
+    // jpeg-encoder takes ink amounts: full cyan shows no red.
+    check(Cmyk, &[255, 0, 0, 0], 0xFF00_FFFF);
+    check(CmykAsYcck, &[255, 0, 0, 0], 0xFF00_FFFF);
+}
+
+#[test]
+fn png_colour_layouts_decode() {
+    use png::BitDepth::{Eight, Sixteen};
+    let open = |bytes: Vec<u8>| decode_bytes(&bytes).unwrap().image.pixels;
+    let deep = png_of(&[0x12, 0xFF, 0x34, 0xFF, 0x56, 0xFF], (1, 1), png::ColorType::Rgb, Sixteen, None);
+    assert_eq!(open(deep), [0xFF12_3456]);
+    let grey = png_of(&[7, 200], (2, 1), png::ColorType::Grayscale, Eight, None);
+    assert_eq!(open(grey), [0xFF07_0707, 0xFFC8_C8C8]);
+    let grey_alpha = png_of(&[7, 128, 200, 255], (2, 1), png::ColorType::GrayscaleAlpha, Eight, None);
+    assert_eq!(open(grey_alpha), [0x8007_0707, 0xFFC8_C8C8]);
+    // Adam7, which the encoder does not write: each pass's rows, every row
+    // behind a filter byte of 0.
+    let mut rows = Vec::new();
+    for (x0, y0, dx, dy) in
+        [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)]
+    {
+        for y in (y0..8).step_by(dy) {
+            rows.push(0);
+            rows.extend((x0..8).step_by(dx).map(|x| (y * 8 + x) as u8));
+        }
+    }
+    let mut info = png::Info::with_size(8, 8);
+    info.color_type = png::ColorType::Grayscale;
+    info.interlaced = true;
+    let mut interlaced = Vec::new();
+    let mut writer = png::Encoder::with_info(&mut interlaced, info).unwrap().write_header().unwrap();
+    writer.write_chunk(png::chunk::IDAT, &miniz_oxide::deflate::compress_to_vec_zlib(&rows, 6)).unwrap();
+    writer.finish().unwrap();
+    // IHDR's last byte of data: interlaced.
+    assert_eq!(interlaced[28], 1);
+    assert_eq!(open(interlaced), (0..64).map(|v| 0xFF00_0000 | (v * 0x01_0101)).collect::<Vec<_>>());
+}
+
 /// paintsimple crosscheck -- --ignored --nocapture`.
 #[test]
 #[ignore = "needs a folder of files made by ImageMagick"]
