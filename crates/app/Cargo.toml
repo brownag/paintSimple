@@ -13,9 +13,8 @@ path = "src/main.rs"
 # `py -3 tools/notices_check.py` names any that is not.
 [dependencies]
 paint-core = { path = "../core" }
-# OpenEXR. Without its default `rayon`
-# feature: no thread pool, so nothing starts until an EXR is opened, and
-# it decodes on the caller's worker.
+# OpenEXR. Without its default `rayon` feature: no thread pool, so nothing
+# starts until an EXR is opened, and it decodes on the caller's worker.
 exr = { version = "1.74", default-features = false }
 # SVGZ's gzip: the inflater `exr` already brings in.
 miniz_oxide = "0.8"
@@ -27,6 +26,20 @@ resvg = { version = "0.51", default-features = false, features = [
     "memmap-fonts",
     "raster-images",
 ] }
+# The common picture formats. resvg already brings in all but the JPEG
+# writer and TIFF.
+png = "0.18"
+gif = "0.14"
+zune-jpeg = "0.5"
+image-webp = "0.2"
+jpeg-encoder = "0.7"
+tiff = "0.11"
+# Text: glyph outlines with their hinting, and the substitutes vertical
+# text needs. resvg brings in both, and the font list and the rasteriser,
+# which it re-exports.
+skrifa = "0.50"
+harfrust = "0.16"
+
 [build-dependencies]
 embed-resource = "3"
 
