@@ -1,0 +1,638 @@
+//! A private session: a headless sway with folders of its own, the program in
+//! it, and the process that removes all of it when the driver ends.
+//!
+//! The driver holds one end of a pipe to that process (`driver reap`), which
+//! waits for the pipe to close. It closes when a session is dropped, on a
+//! panic too, and when the driver dies in any way, `kill -9` and Ctrl+C
+//! included (the process is in a group of its own). It then ends every process
+//! whose `XDG_RUNTIME_DIR` is the session's and removes the session's folder.
+//! Killing that process as well would leave the session behind.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::net::{SocketAddr, UnixStream};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use rustix::process::{Pid, Signal};
+use serde_json::Value;
+
+use crate::input::{self, Button, Input};
+
+/// How long anything may take before a test gives up.
+const DEADLINE: Duration = Duration::from_secs(15);
+/// How long between two looks.
+const POLL: Duration = Duration::from_millis(20);
+
+// ---- The folder and what cleans it up.
+
+/// A new folder `<tmp>/psd-<pid>-<n>`, only the user's.
+fn new_dir() -> Result<PathBuf, String> {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("psd-{}-{n}", std::process::id()));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
+        }
+    }
+}
+
+/// Refuses any folder but one that process `driver` made with [`new_dir`]: the
+/// reaper ends processes and removes files by it.
+fn check_dir(dir: &Path, driver: u32) -> Result<(), String> {
+    let refuse = |why: &str| Err(format!("refusing {}: {why}", dir.display()));
+    let number = dir.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(&format!("psd-{driver}-")));
+    if !number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+        return refuse("not the name of a session of the driver that asks");
+    }
+    if dir.parent() != Some(std::env::temp_dir().as_path()) {
+        return refuse("not in the temporary folder");
+    }
+    // Not following a link: a link is not a folder here.
+    let Ok(meta) = std::fs::symlink_metadata(dir) else { return refuse("not there") };
+    if !meta.is_dir() {
+        return refuse("not a folder");
+    }
+    if meta.uid() != rustix::process::getuid().as_raw() || meta.mode() & 0o7777 != 0o700 {
+        return refuse("not the user's alone");
+    }
+    Ok(())
+}
+
+/// Whether `environ` (as `/proc/<pid>/environ` has it) holds exactly `entry`.
+fn has_entry(environ: &[u8], entry: &[u8]) -> bool {
+    environ.split(|&b| b == 0).any(|e| e == entry)
+}
+
+/// The processes of the session in `dir`: those whose `XDG_RUNTIME_DIR` is its
+/// `run` folder, whole.
+pub fn processes_of(dir: &Path) -> Vec<u32> {
+    let mut entry = b"XDG_RUNTIME_DIR=".to_vec();
+    entry.extend_from_slice(dir.join("run").as_os_str().as_bytes());
+    let Ok(all) = std::fs::read_dir("/proc") else { return Vec::new() };
+    all.filter_map(|p| p.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|&pid| pid > 1 && pid != std::process::id())
+        .filter(|pid| std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|e| has_entry(&e, &entry)))
+        .collect()
+}
+
+/// `driver reap <dir>`: waits for standard input to close, then ends the
+/// session's processes and removes its folder.
+pub fn reap(dir: &Path) -> Result<(), String> {
+    check_dir(dir, std::os::unix::process::parent_id())?;
+    // The driver starts nothing before it has read this.
+    println!("ready");
+    let _ = std::io::stdin().read_to_end(&mut Vec::new());
+    for signal in [Signal::TERM, Signal::KILL] {
+        let start = Instant::now();
+        let mut told = Vec::new();
+        loop {
+            let left = processes_of(dir);
+            if left.is_empty() || start.elapsed() > Duration::from_secs(3) {
+                break;
+            }
+            for pid in left {
+                if !told.contains(&pid)
+                    && let Some(p) = Pid::from_raw(pid as i32)
+                {
+                    let _ = rustix::process::kill_process(p, signal);
+                    told.push(pid);
+                }
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+    // Not following links. The folder was checked to be a session's.
+    std::fs::remove_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+struct Reaper {
+    child: Child,
+    /// The session's sway, waited for once the reaper has ended it.
+    sway: Option<Child>,
+}
+
+impl Reaper {
+    fn start(dir: &Path) -> Result<Self, String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut child = Command::new(exe)
+            .arg("reap")
+            .arg(dir)
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("cannot start the reaper: {e}"))?;
+        let mut ready = String::new();
+        if let Some(out) = child.stdout.take() {
+            let _ = BufReader::new(out).read_line(&mut ready);
+        }
+        let reaper = Self { child, sway: None };
+        if ready.trim() == "ready" { Ok(reaper) } else { Err("the reaper refused the session".into()) }
+    }
+}
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        let _ = self.child.wait();
+        if let Some(sway) = &mut self.sway {
+            let _ = sway.wait();
+        }
+    }
+}
+
+// ---- The proof that a socket is the session's.
+
+/// Fails unless the process listening at the other end of `socket` is `pid`.
+fn check_peer(socket: &UnixStream, pid: u32) -> Result<(), String> {
+    let peer = rustix::net::sockopt::socket_peercred(socket).map_err(|e| e.to_string())?;
+    let peer = peer.pid.as_raw_nonzero().get();
+    if u32::try_from(peer) != Ok(pid) {
+        return Err(format!("refusing a socket of process {peer}, not of this session's sway ({pid})"));
+    }
+    Ok(())
+}
+
+/// Connects to `path` and checks that sway, process `pid`, listens there.
+fn connect(path: &Path, pid: u32) -> Result<UnixStream, String> {
+    let socket = UnixStream::connect(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    check_peer(&socket, pid)?;
+    Ok(socket)
+}
+
+/// Checks both sockets of X display `display` (":1"), in the folder all share.
+fn check_display(display: &str, pid: u32) -> Result<(), String> {
+    let number: u32 = display.strip_prefix(':').and_then(|n| n.parse().ok()).ok_or("sway named no X display")?;
+    let path = format!("/tmp/.X11-unix/X{number}");
+    drop(connect(Path::new(&path), pid)?);
+    // libxcb may try the abstract socket of the same name first.
+    let name = SocketAddr::from_abstract_name(path.as_bytes()).map_err(|e| e.to_string())?;
+    if let Ok(socket) = UnixStream::connect_addr(&name) {
+        check_peer(&socket, pid)?;
+    }
+    Ok(())
+}
+
+// ---- Pictures.
+
+/// A picture of the output: red, green and blue bytes, row by row.
+#[derive(PartialEq, Eq)]
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+}
+
+impl Image {
+    /// The colour at `(x, y)`, which is inside the picture.
+    pub fn at(&self, (x, y): (u32, u32)) -> [u8; 3] {
+        let i = (y * self.width + x) as usize * 3;
+        [self.rgb[i], self.rgb[i + 1], self.rgb[i + 2]]
+    }
+}
+
+/// `grim -t ppm`'s output: `P6`, width, height, 255, each ended by one white
+/// space, then the pixels.
+fn parse_ppm(data: &[u8]) -> Option<Image> {
+    let mut fields = data.splitn(4, |b| b.is_ascii_whitespace());
+    let mut field = || std::str::from_utf8(fields.next()?).ok();
+    if field()? != "P6" {
+        return None;
+    }
+    let (width, height): (u32, u32) = (field()?.parse().ok()?, field()?.parse().ok()?);
+    let rest = fields.next()?.strip_prefix(b"255\n")?;
+    (rest.len() == width as usize * height as usize * 3).then(|| Image { width, height, rgb: rest.to_vec() })
+}
+
+// ---- The program.
+
+/// The program under test, its standard input and output piped to here.
+pub struct Program {
+    child: Child,
+    stdin: ChildStdin,
+    lines: mpsc::Receiver<String>,
+    log: PathBuf,
+}
+
+impl Program {
+    fn spawn(mut command: Command, log: PathBuf) -> Result<Self, String> {
+        let file = std::fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(file);
+        let mut child = command.spawn().map_err(|e| format!("cannot start the program: {e}"))?;
+        let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
+        let (Some(stdin), Some(stdout)) = (stdin, stdout) else { return Err("the program has no pipes".into()) };
+        let (send, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Self { child, stdin, lines, log })
+    }
+
+    /// Sends a test verb and waits for the line that answers it.
+    #[allow(dead_code, reason = "the program reads no verbs yet")]
+    pub fn verb(&mut self, line: &str) -> Result<String, String> {
+        writeln!(self.stdin, "{line}").map_err(|e| format!("{line}: {e}"))?;
+        self.lines.recv_timeout(DEADLINE).map_err(|e| format!("{line}: no answer: {e}"))
+    }
+
+    /// How the program ended, if it has.
+    pub fn exited(&mut self) -> Result<Option<ExitStatus>, String> {
+        self.child.try_wait().map_err(|e| e.to_string())
+    }
+
+    /// What it has written to standard error.
+    pub fn log(&self) -> String {
+        String::from_utf8_lossy(&std::fs::read(&self.log).unwrap_or_default()).into_owned()
+    }
+}
+
+// ---- The session.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Wayland,
+    X11,
+}
+
+/// The program's window, as sway has it.
+pub struct WindowInfo {
+    /// `xdg_shell` or `xwayland`.
+    pub shell: String,
+    /// x, y, width and height, in points.
+    pub rect: (u32, u32, u32, u32),
+}
+
+pub struct Session {
+    pub backend: Backend,
+    scale: f64,
+    dir: PathBuf,
+    wayland: PathBuf,
+    ipc: PathBuf,
+    display: String,
+    /// The output's size in points.
+    output: (u32, u32),
+    /// The window's rectangle when [`Session::wait_for_window`] last saw it.
+    window: (u32, u32, u32, u32),
+    input: Input,
+    /// Last, so that it outlives the rest.
+    _reaper: Reaper,
+}
+
+/// An environment with nothing of the desktop's in it.
+fn private_env(command: &mut Command, dir: &Path) {
+    command.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    command
+        .env("LANG", "C.UTF-8")
+        .env("XDG_RUNTIME_DIR", dir.join("run"))
+        .env("HOME", dir.join("home"))
+        // Unset, libdbus would find the desktop's bus by itself, and a file
+        // window would open there.
+        .env("DBUS_SESSION_BUS_ADDRESS", "disabled:");
+}
+
+/// Waits until `ready` gives something.
+pub fn poll<T>(what: &str, mut ready: impl FnMut() -> Result<Option<T>, String>) -> Result<T, String> {
+    let start = Instant::now();
+    loop {
+        if let Some(value) = ready()? {
+            return Ok(value);
+        }
+        if start.elapsed() > DEADLINE {
+            return Err(format!("no sign of {what} in {DEADLINE:?}"));
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// The first file in `folder` whose name `wanted` takes.
+fn find(folder: &Path, wanted: impl Fn(&str) -> bool) -> Option<PathBuf> {
+    std::fs::read_dir(folder)
+        .ok()?
+        .filter_map(Result::ok)
+        .find(|e| e.file_name().to_str().is_some_and(&wanted))
+        .map(|e| e.path())
+}
+
+/// The last lines of the file at `path`.
+fn tail(path: &Path) -> String {
+    let text = String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).into_owned();
+    let lines: Vec<&str> = text.lines().collect();
+    format!("--- {}:\n{}\n", path.display(), lines[lines.len().saturating_sub(20)..].join("\n"))
+}
+
+impl Session {
+    /// A headless sway with one output of `size` pixels at `scale`, its
+    /// sockets checked, and a pointer and keyboard in it.
+    pub fn start(backend: Backend, scale: f64, size: (u32, u32)) -> Result<Self, String> {
+        let dir = new_dir()?;
+        let mut reaper = Reaper::start(&dir)?;
+        let io = |e: std::io::Error| format!("{}: {e}", dir.display());
+        for name in ["run", "home", "data"] {
+            std::fs::DirBuilder::new().mode(0o700).create(dir.join(name)).map_err(io)?;
+        }
+        let display_file = dir.join("display");
+        let config = format!(
+            "output HEADLESS-1 mode {}x{} scale {scale}\n\
+             default_border none\n\
+             default_floating_border none\n\
+             exec printenv DISPLAY > '{}'\n",
+            size.0,
+            size.1,
+            display_file.display()
+        );
+        std::fs::write(dir.join("sway.cfg"), config).map_err(io)?;
+        let log = dir.join("sway.log");
+        let out = std::fs::File::create(&log).map_err(io)?;
+        let mut command = Command::new("sway");
+        private_env(&mut command, &dir);
+        let child = command
+            .arg("-c")
+            .arg(dir.join("sway.cfg"))
+            .env("WLR_BACKENDS", "headless")
+            .env("WLR_LIBINPUT_NO_DEVICES", "1")
+            .stdin(Stdio::null())
+            .stdout(out.try_clone().map_err(io)?)
+            .stderr(out)
+            .spawn()
+            .map_err(|e| format!("cannot start sway: {e}"))?;
+
+        let sway = reaper.sway.insert(child);
+        let pid = sway.id();
+        let run = dir.join("run");
+        let started = poll("sway", || {
+            if let Ok(Some(status)) = sway.try_wait() {
+                return Err(format!("sway ended: {status}"));
+            }
+            let wayland = find(&run, |n| n.starts_with("wayland-") && !n.ends_with(".lock"));
+            let ipc = find(&run, |n| n.starts_with("sway-ipc.") && n.ends_with(".sock"));
+            let display = std::fs::read_to_string(&display_file).unwrap_or_default();
+            Ok(match (wayland, ipc) {
+                (Some(w), Some(i)) if display.ends_with('\n') => Some((w, i, display.trim().to_owned())),
+                _ => None,
+            })
+        });
+        let (wayland, ipc, display) = started.map_err(|e| format!("{e}\n{}", tail(&log)))?;
+        // Before anything is sent: each socket is this sway's.
+        drop(connect(&ipc, pid)?);
+        check_display(&display, pid)?;
+        let input = Input::new(connect(&wayland, pid)?)?;
+
+        let mut session = Self {
+            backend,
+            scale,
+            dir,
+            wayland,
+            ipc,
+            display,
+            output: (0, 0),
+            window: (0, 0, 0, 0),
+            input,
+            _reaper: reaper,
+        };
+        let outputs = session.ask("get_outputs")?;
+        let (_, _, w, h) = rect(&outputs[0]).ok_or("sway has no output")?;
+        session.output = (w, h);
+        Ok(session)
+    }
+
+    /// The session's folder; `data` in it is the program's `--data-dir`.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    /// The output's size in points.
+    pub fn output_size(&self) -> (u32, u32) {
+        self.output
+    }
+
+    pub fn logs(&self) -> String {
+        tail(&self.dir.join("sway.log")) + &tail(&self.dir.join("app.log"))
+    }
+
+    /// Starts `exe` in the session, unattended and with the session's data
+    /// folder, then `args`, with `env` added.
+    pub fn spawn_app(&self, exe: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<Program, String> {
+        let mut command = Command::new(exe);
+        private_env(&mut command, &self.dir);
+        match self.backend {
+            Backend::Wayland => command.env("SDL_VIDEODRIVER", "wayland").env("WAYLAND_DISPLAY", &self.wayland),
+            Backend::X11 => command.env("SDL_VIDEODRIVER", "x11").env("DISPLAY", &self.display),
+        };
+        command.envs(env.iter().copied()).arg("--unattended").arg("--data-dir").arg(self.dir.join("data")).args(args);
+        Program::spawn(command, self.dir.join("app.log"))
+    }
+
+    /// What `swaymsg -t <what>` answers.
+    fn ask(&self, what: &str) -> Result<Value, String> {
+        let mut command = Command::new("swaymsg");
+        private_env(&mut command, &self.dir);
+        let out = command.env("SWAYSOCK", &self.ipc).args(["-r", "-t", what]).output().map_err(|e| e.to_string())?;
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("swaymsg {what}: {e}"))
+    }
+
+    /// Waits for sway to show the window of `app`.
+    pub fn wait_for_window(&mut self, app: &Program) -> Result<WindowInfo, String> {
+        let pid = u64::from(app.child.id());
+        let window = poll("the program's window", || Ok(find_window(&self.ask("get_tree")?, pid)))?;
+        self.window = window.rect;
+        Ok(window)
+    }
+
+    /// Pixels per point of the program: sway enlarges an X11 program's picture
+    /// itself, so to it a point is a pixel.
+    fn per_point(&self) -> (u32, u32) {
+        match self.backend {
+            Backend::Wayland => input::fraction(self.scale),
+            Backend::X11 => (1, 1),
+        }
+    }
+
+    /// The window's size in the program's pixels.
+    pub fn window_pixels(&self) -> (u32, u32) {
+        let (n, d) = self.per_point();
+        let px = |points: u32| (points * n + d / 2) / d;
+        (px(self.window.2), px(self.window.3))
+    }
+
+    /// Where a pixel of the window is in a picture of the output.
+    pub fn in_grab(&self, (x, y): (u32, u32)) -> (u32, u32) {
+        let (n, d) = self.per_point();
+        let at = |origin: u32, p: u32| ((f64::from(origin) + f64::from(p * d) / f64::from(n)) * self.scale) as u32;
+        (at(self.window.0, x), at(self.window.1, y))
+    }
+
+    pub fn grab(&self) -> Result<Image, String> {
+        let mut command = Command::new("grim");
+        private_env(&mut command, &self.dir);
+        let out = command
+            .env("WAYLAND_DISPLAY", &self.wayland)
+            .args(["-t", "ppm", "-"])
+            .output()
+            .map_err(|e| e.to_string())?;
+        parse_ppm(&out.stdout).ok_or_else(|| format!("grim: {}", String::from_utf8_lossy(&out.stderr)))
+    }
+
+    /// A picture that two grabs in a row agree on.
+    pub fn settled(&self) -> Result<Image, String> {
+        let mut last = self.grab()?;
+        poll("a picture that stays", || {
+            std::thread::sleep(Duration::from_millis(80));
+            let next = self.grab()?;
+            let same = next == last;
+            last = next;
+            Ok(same.then_some(()))
+        })?;
+        Ok(last)
+    }
+
+    /// Moves the pointer to a pixel of the window.
+    pub fn move_to(&mut self, px: (u32, u32)) -> Result<(), String> {
+        let units = input::pointer_units(px, (self.window.0, self.window.1), self.per_point(), self.output);
+        self.input.motion(units)
+    }
+
+    pub fn button(&mut self, button: Button, down: bool) -> Result<(), String> {
+        self.input.button(button, down)
+    }
+
+    /// A left click on a pixel of the window.
+    pub fn click(&mut self, px: (u32, u32)) -> Result<(), String> {
+        self.move_to(px)?;
+        self.button(Button::Left, true)?;
+        self.button(Button::Left, false)
+    }
+
+    pub fn wheel(&mut self, x: i32, y: i32) -> Result<(), String> {
+        self.input.wheel(x, y)
+    }
+
+    pub fn set_mods(&mut self, mask: u32) -> Result<(), String> {
+        self.input.set_mods(mask)
+    }
+
+    pub fn tap(&mut self, code: u32) -> Result<(), String> {
+        self.input.tap(code)
+    }
+}
+
+/// x, y, width and height of a node of sway's tree.
+fn rect(node: &Value) -> Option<(u32, u32, u32, u32)> {
+    let r = &node["rect"];
+    let n = |key: &str| r[key].as_u64().and_then(|v| u32::try_from(v).ok());
+    Some((n("x")?, n("y")?, n("width")?, n("height")?))
+}
+
+/// The window of process `pid` in the tree under `node`.
+fn find_window(node: &Value, pid: u64) -> Option<WindowInfo> {
+    if node["pid"].as_u64() == Some(pid)
+        && let Some(shell) = node["shell"].as_str()
+    {
+        return Some(WindowInfo { shell: shell.to_owned(), rect: rect(node)? });
+    }
+    ["nodes", "floating_nodes"]
+        .iter()
+        .flat_map(|key| node[*key].as_array().into_iter().flatten())
+        .find_map(|child| find_window(child, pid))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn the_reaper_takes_only_a_session_folder() {
+        let me = std::process::id();
+        let good = new_dir().unwrap();
+        check_dir(&good, me).unwrap();
+        // Another driver's.
+        assert!(check_dir(&good, me + 1).is_err());
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(check_dir(&good, me).is_err(), "open to others");
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let link = std::env::temp_dir().join(format!("psd-{me}-999999"));
+        std::os::unix::fs::symlink(&good, &link).unwrap();
+        assert!(check_dir(&link, me).is_err(), "a link");
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, "").unwrap();
+        assert!(check_dir(&link, me).is_err(), "a file");
+        std::fs::remove_file(&link).unwrap();
+        assert!(check_dir(&link, me).is_err(), "not there");
+
+        // The right name in another place, and other folders.
+        let inside = good.join(format!("psd-{me}-1"));
+        std::fs::DirBuilder::new().mode(0o700).create(&inside).unwrap();
+        assert!(check_dir(&inside, me).is_err(), "not in the temporary folder");
+        for other in ["/", "/run/user/1000", "relative", &format!("/tmp/psd-{me}-"), &format!("/tmp/psd-{me}-1/..")] {
+            assert!(check_dir(Path::new(other), me).is_err(), "{other}");
+        }
+        std::fs::remove_dir_all(&good).unwrap();
+    }
+
+    #[test]
+    fn only_the_whole_variable_marks_a_process() {
+        let entry = b"XDG_RUNTIME_DIR=/tmp/psd-1-0/run";
+        assert!(has_entry(b"A=1\0XDG_RUNTIME_DIR=/tmp/psd-1-0/run\0B=2\0", entry));
+        for other in [
+            "XDG_RUNTIME_DIR=/tmp/psd-1-0/run2",
+            "XDG_RUNTIME_DIR=/tmp/psd-1-0/run/x",
+            "XDG_RUNTIME_DIR=/run/user/1000",
+            "OLD_XDG_RUNTIME_DIR=/tmp/psd-1-0/run",
+            "A=XDG_RUNTIME_DIR=/tmp/psd-1-0/run",
+        ] {
+            assert!(!has_entry(other.as_bytes(), entry), "{other}");
+        }
+    }
+
+    #[test]
+    fn another_process_socket_is_refused() {
+        let dir = new_dir().unwrap();
+        let path = dir.join("socket");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        connect(&path, std::process::id()).unwrap();
+        let refused = connect(&path, std::process::id() + 1).unwrap_err();
+        assert!(refused.starts_with("refusing"), "{refused}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_ppm_is_read() {
+        let image = parse_ppm(b"P6\n2 1\n255\n\x01\x02\x03\x04\x05\x06").unwrap();
+        assert_eq!((image.width, image.height, image.at((1, 0))), (2, 1, [4, 5, 6]));
+        assert!(parse_ppm(b"P6\n2 1\n255\n\x01").is_none());
+        assert!(parse_ppm(b"").is_none());
+    }
+
+    #[test]
+    fn a_verb_is_answered_by_a_line() {
+        let dir = new_dir().unwrap();
+        let mut program = Program::spawn(Command::new("cat"), dir.join("log")).unwrap();
+        assert_eq!(program.verb("state"), Ok("state".into()));
+        assert_eq!(program.verb("answer yes"), Ok("answer yes".into()));
+        program.child.kill().unwrap();
+        program.child.wait().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
