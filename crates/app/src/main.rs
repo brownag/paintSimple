@@ -16,6 +16,7 @@ mod draw;
 mod frame;
 mod menu;
 mod panel;
+mod paths;
 mod recovery;
 mod scrollbar;
 mod settings;

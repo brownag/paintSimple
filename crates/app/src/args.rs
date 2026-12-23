@@ -46,7 +46,7 @@ pub struct Args {
     /// The picture to open: the first argument that is not an option.
     pub file: Option<PathBuf>,
     /// Settings, and crash recovery in its `recovery` folder, live here
-    /// instead of `%APPDATA%\paintSimple` and `%LOCALAPPDATA%\paintSimple`.
+    /// instead of the system's folders for them (see `paths`).
     /// Without `--data-dir`, a `data` folder beside the executable is taken
     /// ([`portable_dir`]).
     pub data_dir: Option<PathBuf>,

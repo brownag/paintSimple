@@ -1,6 +1,8 @@
-//! Settings kept between runs: `settings.ini` in `%APPDATA%\paintSimple`
-//! (PLAN.md, Name), or in the folder `Args::data_dir` names: a portable
-//! copy's `data`, or a test's.
+//! Settings kept between runs: `settings.ini` in the folder
+//! `paths::settings_dir` gives (`%APPDATA%\paintSimple` on Windows,
+//! `$XDG_CONFIG_HOME/paintSimple` on Linux, `~/Library/Application
+//! Support/paintSimple` on macOS), or in the folder `Args::data_dir` names:
+//! a portable copy's `data`, or a test's.
 //!
 //! One `key=value` per line, UTF-8, `#` starts a comment; `recent` repeats,
 //! newest first. A value that does not parse leaves its setting at the
@@ -124,6 +126,12 @@ fn color(v: &str) -> Option<u32> {
     }
 }
 
+/// `path` as the value of one `key=value` line, if it can be written there
+/// unaltered: it is UTF-8 and holds no line break.
+pub fn line_value(path: &Path) -> Option<&str> {
+    path.to_str().filter(|s| !s.contains(['\n', '\r']))
+}
+
 fn color_text(c: u32) -> String {
     if c >> 24 == 0xFF { format!("{:06X}", c & 0xFF_FFFF) } else { format!("{c:08X}") }
 }
@@ -133,8 +141,8 @@ impl Settings {
         let mut s = Settings::default();
         let mut maximized = false;
         let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
-        for line in text.lines() {
-            let line = line.trim();
+        for whole in text.lines() {
+            let line = whole.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -171,8 +179,11 @@ impl Settings {
                 }
                 "maximized" => set(&mut maximized),
                 "recent" => {
-                    if !v.is_empty() && s.recent.len() < MAX_RECENT {
-                        s.recent.push(PathBuf::from(v));
+                    // A file name may end in a space, so only the start of
+                    // this value is trimmed.
+                    let name = whole.split_once('=').map_or("", |(_, name)| name.trim_start());
+                    if !name.is_empty() && s.recent.len() < MAX_RECENT {
+                        s.recent.push(PathBuf::from(name));
                     }
                 }
                 "palette" => {
@@ -224,8 +235,10 @@ impl Settings {
             put("window", &format!("{},{},{},{}", p.x, p.y, p.w, p.h));
             put("maximized", b(p.maximized));
         }
-        for r in &self.recent {
-            put("recent", &r.to_string_lossy());
+        // A name that cannot be written as it is would read back as
+        // another file, so it is left out.
+        for r in self.recent.iter().filter_map(|r| line_value(r)) {
+            put("recent", r);
         }
         if let Some(p) = &self.palette {
             put("palette", &p.iter().map(|&c| color_text(c)).collect::<Vec<_>>().join(","));
@@ -269,8 +282,9 @@ pub fn save(dir: &Path, s: &Settings) -> std::io::Result<()> {
 
 /// Writes `bytes` to `path` so that a reader sees the old file or the new
 /// one, never part of either: a temporary file beside it, flushed to disk,
-/// renamed over it (`MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`, atomic
-/// on one NTFS volume). The temporary name is unique to the process and
+/// renamed over it (`rename` on Unix, `MoveFileExW` with
+/// `MOVEFILE_REPLACE_EXISTING` on Windows: atomic on one volume of the usual
+/// file systems). The temporary name is unique to the process and
 /// the call, so two writers of one file never share it.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     static COUNT: AtomicU64 = AtomicU64::new(0);
@@ -290,22 +304,41 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+/// Windows and macOS name files without regard to case, as they are usually
+/// set up; other systems tell `a.png` from `A.png`.
+const FOLD_CASE: bool = cfg!(any(windows, target_os = "macos"));
+
 /// Puts `path` first in `list`, removing an earlier entry for the same file
-/// (paths compare without regard to case, as Windows names files), and
-/// keeps at most [`MAX_RECENT`].
+/// ([`same_path`]), and keeps at most [`MAX_RECENT`].
 pub fn add_recent(list: &mut Vec<PathBuf>, path: &Path) {
-    list.retain(|p| !same_path(p, path));
+    add_recent_folding(list, path, FOLD_CASE);
+}
+
+fn add_recent_folding(list: &mut Vec<PathBuf>, path: &Path, fold: bool) {
+    remove_recent_folding(list, path, fold);
     list.insert(0, path.to_path_buf());
     list.truncate(MAX_RECENT);
 }
 
 /// Drops `path` from `list`.
 pub fn remove_recent(list: &mut Vec<PathBuf>, path: &Path) {
-    list.retain(|p| !same_path(p, path));
+    remove_recent_folding(list, path, FOLD_CASE);
 }
 
+fn remove_recent_folding(list: &mut Vec<PathBuf>, path: &Path, fold: bool) {
+    list.retain(|p| !same_path_folding(p, path, fold));
+}
+
+/// Whether two paths are written alike, without regard to case on Windows
+/// and macOS.
 pub fn same_path(a: &Path, b: &Path) -> bool {
-    a.as_os_str().to_string_lossy().to_lowercase() == b.as_os_str().to_string_lossy().to_lowercase()
+    same_path_folding(a, b, FOLD_CASE)
+}
+
+/// [`same_path`] with the system's rule as a parameter, so tests cover both.
+fn same_path_folding(a: &Path, b: &Path, fold: bool) -> bool {
+    let lower = |p: &Path| p.as_os_str().to_string_lossy().to_lowercase();
+    if fold { lower(a) == lower(b) } else { a.as_os_str() == b.as_os_str() }
 }
 
 #[cfg(test)]
@@ -407,15 +440,46 @@ mod tests {
     fn recent_list() {
         let mut l = Vec::new();
         for p in [r"C:\a.png", r"C:\b.png", r"C:\c.png", r"C:\d.png", r"C:\e.png"] {
-            add_recent(&mut l, Path::new(p));
+            add_recent_folding(&mut l, Path::new(p), true);
         }
         let names = |l: &[PathBuf]| l.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>();
         assert_eq!(names(&l), [r"C:\e.png", r"C:\d.png", r"C:\c.png", r"C:\b.png"]);
-        // Opening one again moves it first, whatever its case.
-        add_recent(&mut l, Path::new(r"c:\C.PNG"));
+        // Opening one again moves it first, whatever its case (the Windows
+        // and macOS rule).
+        add_recent_folding(&mut l, Path::new(r"c:\C.PNG"), true);
         assert_eq!(names(&l), [r"c:\C.PNG", r"C:\e.png", r"C:\d.png", r"C:\b.png"]);
-        remove_recent(&mut l, Path::new(r"C:\E.png"));
+        remove_recent_folding(&mut l, Path::new(r"C:\E.png"), true);
         assert_eq!(names(&l), [r"c:\C.PNG", r"C:\d.png", r"C:\b.png"]);
+    }
+
+    #[test]
+    fn case_matters_only_where_the_system_says_so() {
+        let (a, b) = (Path::new("/p/a.png"), Path::new("/p/A.PNG"));
+        assert!(same_path_folding(a, b, true));
+        assert!(!same_path_folding(a, b, false));
+        assert!(same_path_folding(a, a, false));
+        assert_eq!(same_path(a, b), cfg!(any(windows, target_os = "macos")));
+    }
+
+    #[test]
+    fn a_recent_file_that_cannot_be_written_as_it_is_is_left_out() {
+        let kept = PathBuf::from("/p/kept.png");
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut recent = vec![PathBuf::from("/p/a\nb.png"), PathBuf::from("/p/c\r"), kept.clone()];
+        #[cfg(unix)]
+        recent.push(PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(
+            b"/p/\xff.png".to_vec(),
+        )));
+        let s = Settings { recent, ..Settings::default() };
+        assert_eq!(Settings::parse(&s.to_text()).recent, [kept]);
+    }
+
+    #[test]
+    fn a_recent_file_keeps_the_space_that_ends_its_name() {
+        let s = Settings { recent: vec![PathBuf::from("/p/a.png ")], ..Settings::default() };
+        assert_eq!(Settings::parse(&s.to_text()), s);
+        // Every other value is still trimmed.
+        assert_eq!(Settings::parse("font = Arial \r\n").font.family, "Arial");
     }
 
     #[test]
