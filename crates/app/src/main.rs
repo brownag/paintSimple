@@ -13,6 +13,7 @@ mod chrome;
 mod codec;
 mod commands;
 mod draw;
+mod fonts;
 mod frame;
 mod menu;
 mod panel;

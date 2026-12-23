@@ -59,6 +59,10 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Liberation Sans
+
+The interface's font, `LiberationSans-Regular.ttf` and `LiberationSans-Bold.ttf` in `crates/app/assets/fonts/`, unmodified from version 2.1.5 (https://github.com/liberationfonts), built into the program. Digitized data copyright (c) 2010 Google Corporation with Reserved Font Arimo, Tinos and Cousine; copyright (c) 2012 Red Hat, Inc. with Reserved Font Name Liberation. Licensed under the SIL Open Font License, Version 1.1, whose text is in [crates/app/assets/fonts/LICENSE](crates/app/assets/fonts/LICENSE).
+
 ## Vista-esque Midnight Green
 
 The Classic Dark theme's colours (`CLASSIC_DARK` in `crates/app/src/shared.rs`) are the colour scheme "Vista-esque Midnight Green" by tpenguinltg, https://www.deviantart.com/tpenguinltg/art/Vista-esque-Midnight-Green-563591910, as jspaint ships it in `styles/themes/vista-esque-midnight-green.css`. Changed: the disabled-text colour, which in the scheme equals the button face, is a grey between the face and the highlight. The scheme is licensed under the Creative Commons Attribution-ShareAlike 3.0 Unported licence, https://creativecommons.org/licenses/by-sa/3.0/, and so is this adaptation of it; the rest of paintSimple is not.
