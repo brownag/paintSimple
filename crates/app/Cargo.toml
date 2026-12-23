@@ -39,6 +39,20 @@ tiff = "0.11"
 # which it re-exports.
 skrifa = "0.50"
 harfrust = "0.16"
+# Windows, input and presentation on every system: SDL, built from its own
+# source (this needs CMake and a C compiler) and linked in. The parts
+# switched off are those a paint program has no use for.
+sdl3-sys = { version = "=0.7.4", default-features = false, features = [
+    "build-from-source-static",
+    "no-sdl-audio",
+    "no-sdl-camera",
+    "no-sdl-joystick",
+    "no-sdl-haptic",
+    "no-sdl-hidapi",
+    "no-sdl-sensor",
+    "no-sdl-power",
+    "no-sdl-tray",
+] }
 
 [build-dependencies]
 embed-resource = "3"

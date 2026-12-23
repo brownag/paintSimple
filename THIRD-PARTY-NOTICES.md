@@ -63,6 +63,30 @@ SOFTWARE.
 
 The interface's font, `LiberationSans-Regular.ttf` and `LiberationSans-Bold.ttf` in `crates/app/assets/fonts/`, unmodified from version 2.1.5 (https://github.com/liberationfonts), built into the program. Digitized data copyright (c) 2010 Google Corporation with Reserved Font Arimo, Tinos and Cousine; copyright (c) 2012 Red Hat, Inc. with Reserved Font Name Liberation. Licensed under the SIL Open Font License, Version 1.1, whose text is in [crates/app/assets/fonts/LICENSE](crates/app/assets/fonts/LICENSE).
 
+## SDL
+
+Windows, input and presentation, from https://github.com/libsdl-org/SDL (version 3.4.22), built from the source in the crate `sdl3-src` and linked into the program. Its licence:
+
+```
+Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>
+
+This software is provided 'as-is', without any express or implied
+warranty.  In no event will the authors be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not
+   claim that you wrote the original software. If you use this software
+   in a product, an acknowledgment in the product documentation would be
+   appreciated but is not required.
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+3. This notice may not be removed or altered from any source distribution.
+```
+
 ## Vista-esque Midnight Green
 
 The Classic Dark theme's colours (`CLASSIC_DARK` in `crates/app/src/shared.rs`) are the colour scheme "Vista-esque Midnight Green" by tpenguinltg, https://www.deviantart.com/tpenguinltg/art/Vista-esque-Midnight-Green-563591910, as jspaint ships it in `styles/themes/vista-esque-midnight-green.css`. Changed: the disabled-text colour, which in the scheme equals the button face, is a grey between the face and the highlight. The scheme is licensed under the Creative Commons Attribution-ShareAlike 3.0 Unported licence, https://creativecommons.org/licenses/by-sa/3.0/, and so is this adaptation of it; the rest of paintSimple is not.
@@ -132,6 +156,7 @@ SOFTWARE.
 | Crates | Licence | Used for |
 |---|---|---|
 | `windows`, `windows-core`, `windows-collections`, `windows-future`, `windows-link`, `windows-numerics`, `windows-result`, `windows-strings`, `windows-threading` | MIT or Apache-2.0 | Win32, COM, WIC, Direct3D 11, DXGI |
+| `sdl3-sys` | Zlib | Windows, input and presentation: the bindings to SDL (above) |
 | `exr` | BSD-3-Clause | OpenEXR |
 | `lebe` | BSD-3-Clause | OpenEXR (byte order) |
 | `lz4_flex` | MIT, Copyright (c) 2020 Pascal Seitz | Undo history compression (paint-core) |
