@@ -16,7 +16,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use paint_core::editor::{DEFAULT_PALETTE, Font};
 
 use crate::shared::ThemeId;
-use crate::ui::Parts;
 
 pub const FILE: &str = "settings.ini";
 
@@ -32,6 +31,38 @@ pub struct Placement {
     pub w: i32,
     pub h: i32,
     pub maximized: bool,
+}
+
+/// Which parts of the window View shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Parts {
+    pub tool_box: bool,
+    pub color_box: bool,
+    /// View > Color Box in Tool Box: the colour box stands at the foot of
+    /// the tool box's column, a quarter turn anticlockwise, instead of
+    /// across the window's foot. Kept while the colour box is hidden.
+    pub color_box_in_tool_box: bool,
+    pub status_bar: bool,
+    pub text_toolbar: bool,
+    pub thumbnail: bool,
+    pub fullscreen: bool,
+}
+
+impl Default for Parts {
+    fn default() -> Self {
+        Self {
+            tool_box: true,
+            color_box: true,
+            // Chosen for the main screen at the first start
+            // (`color_box_in_tool_box_fits`).
+            color_box_in_tool_box: false,
+            status_bar: true,
+            // Shown while a text box is open, as in Paint and jspaint.
+            text_toolbar: true,
+            thumbnail: false,
+            fullscreen: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
