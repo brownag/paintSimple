@@ -20,10 +20,7 @@ use crate::sys::{
     DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, RECT,
 };
 use crate::uitext::HFONT;
-// Nothing calls most of these until `frame` and `panel` are active; the
-// attribute goes once `panel` compiles.
-#[allow(unused_imports)]
-pub use crate::uitext::{Fonts, char_edges, fonts, measure, measure_wrapped};
+pub use crate::uitext::{Fonts, char_edges, fonts, measure};
 
 pub fn rc(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
     RECT { left, top, right, bottom }
