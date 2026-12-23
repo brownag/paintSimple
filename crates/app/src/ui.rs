@@ -13,6 +13,14 @@
 //! modules behind the menus reach the app through the `pub(crate)`
 //! functions here.
 //!
+//! The pointer goes by rectangle: the view to the editor or a pan, the rest
+//! of the canvas area to the scroll bars, the rest of the client area to the
+//! chrome. A press holds what took it ([`Hold`]) until its button is
+//! released, wherever the pointer goes, as the Win32 program's capture did.
+//! The handlers on `App` only record what the system should show (the
+//! pointer's shape, text input); [`sync`] hands it over, so that tests need
+//! no window.
+//!
 //! State lives in a thread-local `App`. It is never borrowed across a call
 //! that pumps events (a file window, a message box): what runs under such a
 //! call borrows it again. The hit test, which SDL calls from inside its own
@@ -21,12 +29,14 @@
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
-use paint_core::editor::MARK_MARGIN;
+use paint_core::editor::{ColorSlot, Colors, Cursor, FlipRotate, Key, MARK_MARGIN, Options};
 use paint_core::render::render_region;
-use paint_core::{Editor, Rect, Response, ToolId, View};
+use paint_core::{Button, Editor, Mods, Pointer, Rect, Response, ToolId, Turn, View};
 
 use crate::args::Args;
-use crate::chrome::{self, Backbuffer, Chooser, Layout, intersects};
+use crate::chrome::{self, Backbuffer, Chooser, Hit, Layout, contains, intersects};
+use crate::commands::{self, Command, KeyMods};
+use crate::cursor;
 use crate::draw::{self, offset, rc};
 use crate::frame::{self, Geometry};
 use crate::menu::{self, Menus};
@@ -34,9 +44,13 @@ use crate::scrollbar::{self, Axis, ScrollBars};
 pub(crate) use crate::settings::Parts;
 use crate::settings::Settings;
 use crate::shared::ThemeId;
-use crate::sys::{HTCLIENT, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HTSYSMENU, RECT};
+use crate::sys::{
+    HTCLIENT, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HTSYSMENU, RECT, VIRTUAL_KEY, VK_ADD, VK_BACK, VK_DELETE, VK_DOWN,
+    VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_SPACE,
+    VK_SUBTRACT, VK_UP,
+};
 use crate::uitext::{self, Fonts};
-use crate::window::{self, Event, MouseButton};
+use crate::window::{self, Event, Held, MouseButton, SystemPointer};
 use crate::{jobs, timing};
 
 /// The smallest the window can be made, in pixels.
@@ -56,6 +70,44 @@ const COMPRESS_JOB_BYTES: usize = 64 << 20;
 /// scale), from which View > Color Box in Tool Box starts on when no
 /// settings say otherwise.
 pub const COLOR_BOX_IN_TOOL_BOX_SCREEN_H: i32 = 850;
+
+/// The pixels one wheel notch scrolls at UI scale 1: Windows' default of
+/// three lines of 32. SDL tells no setting of the system's.
+const WHEEL_NOTCH: i32 = 3 * 32;
+
+/// What holds the pointer from a press to its release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hold {
+    /// The editor's press: a stroke, a selection, a handle.
+    Canvas(MouseButton),
+    /// A pan, with the pointer's last position.
+    Pan(MouseButton, (i32, i32)),
+    /// A scroll bar's arrow, track or thumb.
+    Scroll,
+    /// Opacity slider `.1`.
+    Alpha(MouseButton, usize),
+    /// Any other press on the chrome; `.1`: it began on an item of the
+    /// options box, and chooses what it glides over.
+    Chrome(MouseButton, bool),
+}
+
+impl Hold {
+    /// The button whose release ends it.
+    fn button(self) -> MouseButton {
+        match self {
+            Hold::Canvas(b) | Hold::Pan(b, _) | Hold::Alpha(b, _) | Hold::Chrome(b, _) => b,
+            Hold::Scroll => MouseButton::Left,
+        }
+    }
+}
+
+/// The pointer's shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    Tool(Cursor),
+    /// Panning, or Space held ready to pan.
+    Pan,
+}
 
 /// The three rectangles of the window, in window pixels.
 #[derive(Clone, Copy, Debug, Default)]
@@ -134,6 +186,18 @@ struct App {
     active: bool,
     /// The caption button held down, and whether the pointer is over it.
     pressed: Option<(frame::Button, bool)>,
+    hold: Option<Hold>,
+    /// Space is held: a left drag over the view pans.
+    space: bool,
+    /// The parts of a wheel notch not yet a step of zoom.
+    zoom_rest: f32,
+    /// The parts of a pixel the wheel has not yet scrolled, x and y.
+    scroll_rest: (f32, f32),
+    /// The pointer's shape and scale as last given to the system.
+    shown_pointer: Option<(Shape, i32)>,
+    /// Text input as last given to the system: on, with the caret's
+    /// rectangle.
+    shown_text: Option<Option<RECT>>,
     timers: Timers,
     quit: bool,
 }
@@ -280,6 +344,12 @@ impl App {
             hover_alpha: None,
             active: true,
             pressed: None,
+            hold: None,
+            space: false,
+            zoom_rest: 0.0,
+            scroll_rest: (0.0, 0.0),
+            shown_pointer: None,
+            shown_text: None,
             timers: Timers::default(),
             quit: false,
         }
@@ -433,6 +503,9 @@ impl App {
             }
         }
         self.show(r);
+        if r.capture == Some(false) && matches!(self.hold, Some(Hold::Canvas(_))) {
+            self.hold = None;
+        }
         if r.view_changed {
             self.sync_scrollbars();
             self.view_changed();
@@ -615,6 +688,496 @@ impl App {
         // The caption and the border change colour.
         self.damage_all();
     }
+
+    fn run_timers(&mut self, now: Instant) {
+        let due = |t: &mut Option<Instant>| t.take_if(|t| *t <= now).is_some();
+        if due(&mut self.timers.scroll)
+            && let Some((axis, pos)) = self.scroll.repeat(&self.view, self.scale)
+        {
+            self.scroll_to(axis, pos);
+        }
+        if self.scroll.pressing() && self.timers.scroll.is_none() {
+            self.timers.scroll = Some(now + Duration::from_millis(scrollbar::REPEAT_MS.into()));
+        }
+        // Crash recovery's second comes with the files.
+        due(&mut self.timers.files);
+        if due(&mut self.timers.tick) {
+            let r = self.editor.tick(window::now());
+            self.apply(&r);
+        }
+    }
+
+    // ---- The mouse and the keyboard.
+
+    /// An event past the frame; returns the command a shortcut asks for,
+    /// which runs once the app state is released.
+    fn input(&mut self, e: &Event) -> Option<Command> {
+        match *e {
+            Event::Move { x, y, buttons, mods, time } => self.pointer_moved((x, y), buttons, mods, time),
+            Event::Button { button, down: true, x, y, mods, time, .. } => {
+                self.button_down(button, (x, y), mods, time);
+            }
+            Event::Button { button, down: false, x, y, mods, time, .. } => {
+                self.button_up(button, (x, y), mods, time);
+            }
+            // A held press follows the pointer out of the window.
+            Event::Leave if self.hold.is_none() => {
+                self.leave_view();
+                self.hover_button = None;
+                self.hover_alpha = None;
+                self.refresh_status();
+            }
+            Event::Wheel { dx, dy, x, y, mods } => self.wheel((dx, dy), (x, y), mods),
+            Event::Key { vk, down, mods, .. } => return self.key(vk, down, mods),
+            Event::Text(ref s) => self.typed(s),
+            Event::Focus(false) => {
+                self.lose_hold();
+                // Space's release goes to the window that has the focus.
+                self.space = false;
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn pointer_moved(&mut self, at: (i32, i32), buttons: Held, mods: Mods, time: Duration) {
+        // Without the holding button its release went elsewhere.
+        let held = |b| match b {
+            MouseButton::Left => buttons.left,
+            MouseButton::Middle => buttons.middle,
+            MouseButton::Right => buttons.right,
+        };
+        if self.hold.is_some_and(|h| !held(h.button())) {
+            self.lose_hold();
+        }
+        match self.hold {
+            Some(Hold::Canvas(_)) => self.canvas_move(at, mods, time),
+            Some(Hold::Pan(button, last)) => {
+                self.hold = Some(Hold::Pan(button, at));
+                if at != last {
+                    self.scroll_by(last.0 - at.0, last.1 - at.1);
+                }
+            }
+            Some(Hold::Scroll) => {
+                let area = self.rects.area;
+                // Over the pressed arrow or not: it shows pressed or not.
+                self.damage(area);
+                let step = self.scroll.drag(&self.view, self.scale, at.0 - area.left, at.1 - area.top);
+                if let Some((axis, pos)) = step {
+                    self.scroll_to(axis, pos);
+                }
+            }
+            Some(Hold::Alpha(_, k)) => self.set_alpha(k, at),
+            Some(Hold::Chrome(_, glide)) => {
+                if let Hit::Option(i) = self.chrome_hover(at)
+                    && glide
+                {
+                    self.choose_option(i);
+                }
+            }
+            None => self.hover(at, mods, time),
+        }
+    }
+
+    /// The pointer is at `at` with nothing held.
+    fn hover(&mut self, at: (i32, i32), mods: Mods, time: Duration) {
+        if contains(&self.rects.view, at.0, at.1) {
+            self.hover_button = None;
+            self.hover_alpha = None;
+            self.canvas_move(at, mods, time);
+        } else {
+            self.leave_view();
+            self.chrome_hover(at);
+        }
+    }
+
+    fn button_down(&mut self, button: MouseButton, at: (i32, i32), mods: Mods, time: Duration) {
+        if let Some(hold) = self.hold {
+            // A second button cancels what the first began, as in Paint.
+            if matches!(hold, Hold::Canvas(_)) {
+                self.canvas_button(button, true, at, mods, time);
+            }
+            return;
+        }
+        if contains(&self.rects.view, at.0, at.1) {
+            if button == MouseButton::Middle || (button == MouseButton::Left && self.space) {
+                self.hold = Some(Hold::Pan(button, at));
+            } else {
+                self.canvas_button(button, true, at, mods, time);
+            }
+        } else if contains(&self.rects.area, at.0, at.1) {
+            if button == MouseButton::Left {
+                self.scroll_press(at);
+            }
+        } else if button != MouseButton::Middle {
+            self.chrome_press(button, at, mods.ctrl);
+        }
+    }
+
+    fn button_up(&mut self, button: MouseButton, at: (i32, i32), mods: Mods, time: Duration) {
+        let over_view = contains(&self.rects.view, at.0, at.1);
+        match self.hold {
+            Some(hold) if hold.button() == button => {
+                self.hold = None;
+                match hold {
+                    Hold::Canvas(_) => self.canvas_button(button, false, at, mods, time),
+                    Hold::Scroll => self.scroll_release(),
+                    Hold::Pan(..) | Hold::Alpha(..) | Hold::Chrome(..) => {}
+                }
+                // What is now under the pointer, as Windows told once the
+                // capture was gone.
+                if !over_view || !matches!(hold, Hold::Canvas(_)) {
+                    self.hover(at, mods, time);
+                }
+            }
+            Some(Hold::Canvas(_)) => self.canvas_button(button, false, at, mods, time),
+            None if over_view => self.canvas_button(button, false, at, mods, time),
+            _ => {}
+        }
+    }
+
+    /// The hold ends without its release.
+    fn lose_hold(&mut self) {
+        match self.hold.take() {
+            Some(Hold::Canvas(_)) => {
+                let r = self.editor.cancel();
+                self.apply(&r);
+            }
+            Some(Hold::Scroll) => self.scroll_release(),
+            Some(Hold::Pan(..) | Hold::Alpha(..) | Hold::Chrome(..)) | None => {}
+        }
+    }
+
+    /// The pointer at window pixel `at`, as the editor takes it.
+    fn pointer(&self, at: (i32, i32), mods: Mods, time: Duration) -> Pointer {
+        let view = self.rects.view;
+        Pointer::at(&self.view, at.0 - view.left, at.1 - view.top, mods, time)
+    }
+
+    fn canvas_move(&mut self, at: (i32, i32), mods: Mods, time: Duration) {
+        let p = self.pointer(at, mods, time);
+        self.over_view = true;
+        let inside = p.x >= 0 && p.y >= 0 && p.x < self.view.image_w && p.y < self.view.image_h;
+        self.cursor = inside.then_some((p.x, p.y));
+        let r = self.editor.pointer_move(&mut self.view, p);
+        self.apply(&r);
+    }
+
+    /// The left or right button over the view, or with the canvas held.
+    fn canvas_button(&mut self, button: MouseButton, down: bool, at: (i32, i32), mods: Mods, time: Duration) {
+        let b = match button {
+            MouseButton::Left => Button::Left,
+            MouseButton::Right => Button::Right,
+            MouseButton::Middle => return,
+        };
+        let p = self.pointer(at, mods, time);
+        let r = if down {
+            self.editor.pointer_down(&mut self.view, p, b)
+        } else {
+            self.editor.pointer_up(&mut self.view, p, b)
+        };
+        if r.capture == Some(true) {
+            self.hold = Some(Hold::Canvas(button));
+        }
+        self.apply(&r);
+    }
+
+    fn leave_view(&mut self) {
+        if std::mem::take(&mut self.over_view) {
+            self.cursor = None;
+            let r = self.editor.pointer_leave();
+            self.apply(&r);
+        }
+    }
+
+    /// A press on the canvas area, which only the scroll bars show: an
+    /// arrow or the track steps at once and again while held, the thumb
+    /// follows the pointer.
+    fn scroll_press(&mut self, at: (i32, i32)) {
+        let area = self.rects.area;
+        let step = self.scroll.press(&self.view, self.scale, at.0 - area.left, at.1 - area.top);
+        if !self.scroll.pressing() {
+            return;
+        }
+        self.hold = Some(Hold::Scroll);
+        self.damage(area);
+        if let Some((axis, pos)) = step {
+            self.timers.scroll = Some(Instant::now() + Duration::from_millis(scrollbar::FIRST_DELAY_MS.into()));
+            self.scroll_to(axis, pos);
+        }
+    }
+
+    fn scroll_release(&mut self) {
+        if self.scroll.release() {
+            self.timers.scroll = None;
+            self.damage(self.rects.area);
+        }
+    }
+
+    /// The chooser the options box shows.
+    fn chooser(&self) -> Chooser {
+        Chooser::for_tool(self.editor.tool(), self.editor.picked_color())
+    }
+
+    /// What of the chrome is at window pixel `at`.
+    fn chrome_hit(&self, at: (i32, i32)) -> Hit {
+        let main = self.rects.main;
+        self.layout.hit(at.0 - main.left, at.1 - main.top, self.chooser())
+    }
+
+    /// The status bar describes the tool button or slider under the
+    /// pointer; returns what is there.
+    fn chrome_hover(&mut self, at: (i32, i32)) -> Hit {
+        let hit = self.chrome_hit(at);
+        self.hover_button = match hit {
+            Hit::Tool(i) => Some(i),
+            Hit::Fit => Some(chrome::TOOLS),
+            Hit::NormalSize => Some(chrome::NORMAL_SIZE),
+            _ => None,
+        };
+        self.hover_alpha = match hit {
+            Hit::Alpha(k) => Some(k),
+            _ => None,
+        };
+        self.refresh_status();
+        hit
+    }
+
+    fn chrome_press(&mut self, button: MouseButton, at: (i32, i32), ctrl: bool) {
+        let right = button == MouseButton::Right;
+        let mut hold = Hold::Chrome(button, false);
+        match self.chrome_hit(at) {
+            Hit::Option(i) => {
+                hold = Hold::Chrome(button, !right);
+                self.choose_option(i);
+            }
+            Hit::Swatch(i) => {
+                let b = if right { Button::Right } else { Button::Left };
+                let r = self.editor.pick_swatch(i, b, ctrl);
+                self.apply(&r);
+            }
+            Hit::Alpha(k) => {
+                hold = Hold::Alpha(button, k);
+                self.hover_alpha = Some(k);
+                self.set_alpha(k, at);
+            }
+            Hit::Colors => {
+                let c = self.editor.colors();
+                let r = self.editor.set_colors(Colors { primary: c.secondary, secondary: c.primary, ..c });
+                self.apply(&r);
+            }
+            Hit::Tool(i) => {
+                let r = self.editor.select_tool(ToolId::ALL[i]);
+                self.apply(&r);
+            }
+            Hit::Fit => {
+                fit(&mut self.view, &self.scroll);
+                self.zoomed();
+            }
+            // As View > Zoom > Normal Size does (`set_zoom`).
+            Hit::NormalSize => {
+                self.view.zoom_at(100, 0, 0);
+                self.zoomed();
+            }
+            Hit::Nothing => {}
+        }
+        self.hold = Some(hold);
+    }
+
+    /// Chooses item `i` of the options box's chooser, unless it is chosen
+    /// already. The magnifier's items zoom the view, as jspaint's
+    /// `set_magnification` does: about the view's top-left corner.
+    fn choose_option(&mut self, i: usize) {
+        let chooser = self.chooser();
+        if chooser.chosen(&self.editor.options(), self.view.zoom_pct) == Some(i) {
+            return;
+        }
+        if chooser == Chooser::Magnifier {
+            self.view.zoom_at(chrome::MAGNIFIER_CHOICES[i], 0, 0);
+            self.zoomed();
+        } else {
+            let o = chooser.choose(i, self.editor.options());
+            let r = self.editor.set_options(o);
+            self.apply(&r);
+        }
+    }
+
+    /// Opacity slider `k` (0 the primary colour's, 1 the secondary's) takes
+    /// the value at window pixel `at`.
+    fn set_alpha(&mut self, k: usize, at: (i32, i32)) {
+        let main = self.rects.main;
+        let alpha = self.layout.alpha_at(k, at.0 - main.left, at.1 - main.top);
+        let slot = if k == 0 { ColorSlot::Primary } else { ColorSlot::Secondary };
+        let r = self.editor.set_alpha(slot, alpha);
+        self.apply(&r);
+    }
+
+    /// The wheel, in notches: `dx` right, `dy` away from the user. It
+    /// scrolls from anywhere in the window; with Ctrl it zooms about the
+    /// pointer, or about the middle of the view if the pointer is off it.
+    fn wheel(&mut self, (dx, dy): (f32, f32), at: (i32, i32), mods: Mods) {
+        if mods.ctrl && dy != 0.0 {
+            let view = self.rects.view;
+            let (x, y) = if contains(&view, at.0, at.1) {
+                (at.0 - view.left, at.1 - view.top)
+            } else {
+                (self.view.viewport_w / 2, self.view.viewport_h / 2)
+            };
+            let steps = whole(&mut self.zoom_rest, dy);
+            if steps != 0 {
+                self.view.zoom_at(View::ladder_step(self.view.zoom_pct, steps), x, y);
+                self.zoomed();
+            }
+            return;
+        }
+        // Wheel towards the user scrolls down, with Shift right.
+        let (x, y) = if mods.shift { (dx - dy, 0.0) } else { (dx, -dy) };
+        let notch = (WHEEL_NOTCH * self.scale) as f32;
+        let sx = whole(&mut self.scroll_rest.0, x * notch);
+        let sy = whole(&mut self.scroll_rest.1, y * notch);
+        if (sx, sy) != (0, 0) {
+            self.scroll_by(sx, sy);
+        }
+    }
+
+    /// A key for the editor, Space for panning, or one of jspaint's
+    /// shortcuts (research/jspaint-map.md section 2.3).
+    fn key(&mut self, vk: VIRTUAL_KEY, down: bool, mods: Mods) -> Option<Command> {
+        // A text box takes Space as a character.
+        if vk == VK_SPACE && !(down && self.editor.has_text_box()) {
+            self.space = down;
+            return None;
+        }
+        if !down {
+            return None;
+        }
+        // The floating selection and the text box take their keys first;
+        // Shift+Del and Shift+Ins are Cut and Paste.
+        let shortcut_first = mods.ctrl || mods.alt || (mods.shift && (vk == VK_DELETE || vk == VK_INSERT));
+        if !shortcut_first {
+            let text = self.editor.has_text_box();
+            let key = match vk {
+                VK_ESCAPE => Some(Key::Escape),
+                VK_RETURN => Some(Key::Enter),
+                VK_DELETE => Some(Key::Delete),
+                VK_BACK => Some(Key::Backspace),
+                VK_LEFT => Some(Key::Left),
+                VK_RIGHT => Some(Key::Right),
+                VK_UP => Some(Key::Up),
+                VK_DOWN => Some(Key::Down),
+                VK_HOME => Some(Key::Home),
+                VK_END => Some(Key::End),
+                VK_OEM_PLUS => Some(Key::Plus),
+                VK_OEM_MINUS => Some(Key::Minus),
+                // The keypad's + and - zoom (`commands::accelerator`),
+                // but a text box takes them, so the characters they type
+                // arrive.
+                VK_ADD if text => Some(Key::Plus),
+                VK_SUBTRACT if text => Some(Key::Minus),
+                _ => None,
+            };
+            let m = Mods { shift: mods.shift, ctrl: false, alt: false };
+            if let Some(r) = key.and_then(|k| self.editor.key(&mut self.view, k, m)) {
+                self.apply(&r);
+                return None;
+            }
+        }
+        // Ctrl+A in a text box belongs to the text box, which has no text
+        // selection: nothing happens.
+        if mods.ctrl && vk.0 == u16::from(b'A') && self.editor.has_text_box() {
+            return None;
+        }
+        commands::accelerator(vk.0, KeyMods { ctrl: mods.ctrl, shift: mods.shift, alt: mods.alt })
+    }
+
+    /// Typed characters, for the text tool. Control characters arrive as
+    /// keys instead ([`key`](Self::key)).
+    fn typed(&mut self, s: &str) {
+        let s: String = s.chars().filter(|c| !c.is_control()).collect();
+        if !s.is_empty() {
+            let r = self.editor.text_input(&s);
+            self.apply(&r);
+        }
+    }
+
+    /// The shape the pointer should have, and the scale it is drawn at.
+    fn wanted_pointer(&self) -> (Shape, i32) {
+        let shape = if matches!(self.hold, Some(Hold::Pan(..))) || (self.space && self.over_view) {
+            Shape::Pan
+        } else if self.over_view {
+            Shape::Tool(self.editor.cursor())
+        } else {
+            Shape::Tool(Cursor::Arrow)
+        };
+        (shape, self.scale)
+    }
+
+    /// `Some` while a text box is open, with the caret's rectangle in window
+    /// pixels, where an input method puts its window.
+    fn wanted_text_input(&self) -> Option<Option<RECT>> {
+        self.editor.has_text_box().then(|| {
+            self.editor.text_caret().map(|(caret, _)| {
+                let s = self.view.image_rect_on_screen(caret);
+                offset(rc(s.x, s.y, s.right(), s.bottom()), self.rects.view.left, self.rects.view.top)
+            })
+        })
+    }
+}
+
+/// Adds `add` to what is left over in `rest` and takes the whole steps out.
+/// What was left of the other direction is dropped.
+fn whole(rest: &mut f32, add: f32) -> i32 {
+    if *rest * add < 0.0 {
+        *rest = 0.0;
+    }
+    *rest += add;
+    let steps = rest.trunc();
+    *rest -= steps;
+    steps as i32
+}
+
+/// Gives the system the pointer's shape.
+fn set_pointer(shape: Shape, scale: i32) {
+    let system = match shape {
+        Shape::Pan => SystemPointer::Move,
+        Shape::Tool(c) => {
+            if let Some(d) = cursor::drawn(c, scale) {
+                let key = (c as u64) << 32 | scale as u64;
+                window::set_pointer(window::Pointer::Drawn { key, w: d.w, h: d.h, hot: d.hot, pixels: &d.pixels });
+                return;
+            }
+            match c {
+                Cursor::IBeam => SystemPointer::IBeam,
+                Cursor::Cross => SystemPointer::Cross,
+                Cursor::Move => SystemPointer::Move,
+                Cursor::SizeNS => SystemPointer::SizeNS,
+                Cursor::SizeWE => SystemPointer::SizeWE,
+                Cursor::SizeNWSE => SystemPointer::SizeNWSE,
+                Cursor::SizeNESW => SystemPointer::SizeNESW,
+                _ => SystemPointer::Arrow,
+            }
+        }
+    };
+    window::set_pointer(window::Pointer::System(system));
+}
+
+/// Gives the system what the handlers want of it, where that changed.
+fn sync() {
+    let Some((pointer, text)) = with_app(|a| {
+        let p = a.wanted_pointer();
+        let t = a.wanted_text_input();
+        let pointer = (a.shown_pointer.replace(p) != Some(p)).then_some(p);
+        let text = (std::mem::replace(&mut a.shown_text, t) != t).then_some(t);
+        (pointer, text)
+    }) else {
+        return;
+    };
+    if let Some((shape, scale)) = pointer {
+        set_pointer(shape, scale);
+    }
+    if let Some(t) = text {
+        window::text_input(t.is_some(), t.flatten());
+    }
 }
 
 // ---- The loop.
@@ -641,6 +1204,7 @@ fn flush() {
     if with_app(|a| a.geometry.maximized != maximized) == Some(true) {
         relayout();
     }
+    sync();
     with_app(|a| {
         if a.damage.is_empty() && !std::mem::take(&mut a.exposed) {
             return;
@@ -673,7 +1237,12 @@ fn event(e: Event) {
 }
 
 /// The mouse and the keyboard, past the frame.
-fn input(_e: &Event) {}
+fn input(e: &Event) {
+    if let Some(c) = with_app(|a| a.input(e)).flatten() {
+        run_command(c);
+    }
+    compress_history();
+}
 
 /// What a file window's own loop does with what happens: all but the
 /// timers. A request to close is only remembered, for [`run`]'s loop.
@@ -683,24 +1252,8 @@ fn idle(e: Event) {
 }
 
 fn run_timers(now: Instant) {
-    let response = with_app(|a| {
-        let due = |t: &mut Option<Instant>| t.take_if(|t| *t <= now).is_some();
-        if due(&mut a.timers.scroll)
-            && let Some(step) = a.scroll.repeat(&a.view, a.scale)
-        {
-            a.scroll_to(step.0, step.1);
-        }
-        if a.scroll.pressing() && a.timers.scroll.is_none() {
-            a.timers.scroll = Some(now + Duration::from_millis(scrollbar::REPEAT_MS.into()));
-        }
-        // Crash recovery's second comes with the files.
-        due(&mut a.timers.files);
-        due(&mut a.timers.tick).then(|| a.editor.tick(window::now()))
-    })
-    .flatten();
-    if let Some(r) = response {
-        apply(r);
-    }
+    with_app(|a| a.run_timers(now));
+    compress_history();
 }
 
 /// Closes the window however [`run`] is left, after writing the timing log.
@@ -921,6 +1474,91 @@ pub(crate) fn set_theme(id: ThemeId) {
     blank_changed(old);
 }
 
+/// Runs a menu command, from the menu bar, a shortcut or a button.
+pub(crate) fn run_command(c: Command) {
+    match c {
+        Command::New | Command::Open | Command::Save | Command::SaveAs | Command::Recent(_) | Command::Exit => {
+            file_command(c)
+        }
+        Command::Undo => editor_do(|ed, _| ed.undo()),
+        Command::Repeat => editor_do(|ed, _| ed.redo()),
+        Command::ClearSelection => editor_do(|ed, _| ed.clear_selection()),
+        Command::SelectAll => editor_do(|ed, _| ed.select_all()),
+        Command::ToolBox => set_parts(Parts { tool_box: !parts().tool_box, ..parts() }),
+        Command::ColorBox => set_parts(Parts { color_box: !parts().color_box, ..parts() }),
+        Command::ColorBoxInToolBox if parts().color_box => {
+            set_parts(Parts { color_box_in_tool_box: !parts().color_box_in_tool_box, ..parts() })
+        }
+        Command::ColorBoxInToolBox => {}
+        Command::StatusBar => set_parts(Parts { status_bar: !parts().status_bar, ..parts() }),
+        Command::ZoomNormal => set_zoom(100),
+        Command::ZoomLarge => set_zoom(400),
+        Command::ZoomIn => zoom_step(1),
+        Command::ZoomOut => zoom_step(-1),
+        Command::ZoomToWindow => {
+            with_app(|a| {
+                fit(&mut a.view, &a.scroll);
+                a.zoomed();
+            });
+            compress_history();
+        }
+        Command::ShowGrid => {
+            with_app(|a| {
+                a.view.grid = !a.view.grid;
+                a.view_changed();
+            });
+        }
+        Command::InvertColors => editor_do(|ed, _| ed.invert_colors()),
+        Command::ClearImage => editor_do(|ed, _| ed.clear_image()),
+        Command::DrawOpaque => editor_do(|ed, _| {
+            let o = ed.options();
+            ed.set_options(Options { draw_opaque: !o.draw_opaque, ..o })
+        }),
+        Command::BlendTransparency => editor_do(|ed, _| {
+            let o = ed.options();
+            ed.set_options(Options { blend: !o.blend, ..o })
+        }),
+        Command::Theme(t) => set_theme(t),
+        Command::LowLatency => {
+            with_app(|a| a.low_latency = !a.low_latency);
+        }
+        Command::ThemeBlank => {
+            let old = blank_color(theme(), theme_blank());
+            with_app(|a| a.theme_blank = !a.theme_blank);
+            blank_changed(old);
+        }
+        Command::RotateLeft => editor_do(|ed, _| ed.flip_rotate(FlipRotate::Rotate(Turn::Ccw90))),
+        Command::RotateRight => editor_do(|ed, _| ed.flip_rotate(FlipRotate::Rotate(Turn::Cw90))),
+        // Not there yet. Milestone 4: dialogs, tool windows, fullscreen and
+        // View Bitmap. Milestone 5: the clipboard, Copy To, Paste From, Get
+        // and Save Colors, and the entries in Windows' Explorer.
+        Command::History
+        | Command::TextToolbar
+        | Command::ShowThumbnail
+        | Command::ViewBitmap
+        | Command::Fullscreen
+        | Command::ZoomCustom
+        | Command::FlipRotate
+        | Command::StretchSkew
+        | Command::Attributes
+        | Command::EditColors
+        | Command::About
+        | Command::Cut
+        | Command::Copy
+        | Command::Paste
+        | Command::CopyTo
+        | Command::PasteFrom
+        | Command::GetColors
+        | Command::SaveColors
+        | Command::Integration
+        | Command::HidePaintEdit => {}
+    }
+}
+
+/// New, Open, Save, Save As, the recent files and Exit: empty until the
+/// files are converted.
+fn file_command(_command: Command) {}
+
 #[cfg(test)]
 mod tests {
     use paint_core::{Button, Document, Mods, Pointer};
@@ -1058,6 +1696,231 @@ mod tests {
         assert!(a.damage.iter().all(|&d| covers(view, d) || covers(a.geometry.client, d)), "{:?}", a.damage);
         a.paint();
         assert_eq!(pixel(&a), 0xFF00_0000);
+    }
+
+    const L: MouseButton = MouseButton::Left;
+    const R: MouseButton = MouseButton::Right;
+    const M: MouseButton = MouseButton::Middle;
+
+    /// An app in a 640 x 480 window at scale 1, the 100 x 80 picture at
+    /// `zoom`.
+    fn shown(zoom: u32) -> App {
+        let mut a = app();
+        a.resize(640, 480, 1.0, false);
+        a.view.zoom_pct = zoom;
+        a.zoomed();
+        a
+    }
+
+    /// The window pixel of the middle of image pixel `(x, y)`.
+    fn at(a: &App, x: i32, y: i32) -> (i32, i32) {
+        let s = a.view.image_rect_on_screen(Rect::new(x, y, 1, 1));
+        (s.x + s.w / 2 + a.rects.view.left, s.y + s.h / 2 + a.rects.view.top)
+    }
+
+    /// The window pixel of the middle of a rectangle of the layout.
+    fn chrome_at(a: &App, r: RECT) -> (i32, i32) {
+        ((r.left + r.right) / 2 + a.rects.main.left, (r.top + r.bottom) / 2 + a.rects.main.top)
+    }
+
+    fn button(a: &mut App, button: MouseButton, (x, y): (i32, i32), down: bool) {
+        a.input(&Event::Button { button, down, clicks: 1, x, y, mods: Mods::default(), time: Duration::ZERO });
+    }
+
+    fn move_to(a: &mut App, (x, y): (i32, i32), held: Option<MouseButton>) {
+        let buttons = Held { left: held == Some(L), middle: held == Some(M), right: held == Some(R) };
+        a.input(&Event::Move { x, y, buttons, mods: Mods::default(), time: Duration::ZERO });
+    }
+
+    fn press_key(a: &mut App, vk: VIRTUAL_KEY, down: bool) -> Option<Command> {
+        a.input(&Event::Key { vk, down, repeat: false, mods: Mods::default() })
+    }
+
+    fn roll(a: &mut App, dy: f32, (x, y): (i32, i32), ctrl: bool) {
+        a.input(&Event::Wheel { dx: 0.0, dy, x, y, mods: Mods { ctrl, ..Default::default() } });
+    }
+
+    /// The picture's pixels that are not white.
+    fn ink(a: &App) -> Vec<(i32, i32)> {
+        let all = (0..a.view.image_h).flat_map(|y| (0..a.view.image_w).map(move |x| (x, y)));
+        all.filter(|&(x, y)| a.editor.doc().get(x, y) != Some(0xFFFF_FFFF)).collect()
+    }
+
+    #[test]
+    fn a_drag_begun_on_the_canvas_keeps_the_canvas_outside_it() {
+        let mut a = shown(100);
+        let tool = chrome_at(&a, a.layout.tool(3));
+        let (from, to) = (at(&a, 10, 10), at(&a, 30, 10));
+        // All in one batch, with the move that came before the press, whose
+        // buttons are still empty.
+        move_to(&mut a, from, None);
+        button(&mut a, L, from, true);
+        move_to(&mut a, tool, Some(L));
+        assert_eq!((a.hold, a.hover_button), (Some(Hold::Canvas(L)), None));
+        a.input(&Event::Leave);
+        assert!(a.over_view);
+        move_to(&mut a, to, Some(L));
+        button(&mut a, L, tool, false);
+        assert_eq!(a.hold, None);
+        assert_eq!(a.editor.tool(), ToolId::Pencil);
+        assert!(ink(&a).contains(&(10, 10)) && ink(&a).contains(&(30, 10)), "{:?}", ink(&a));
+        // Released off the view: the view was left, the tool is described.
+        assert_eq!((a.over_view, a.cursor, a.hover_button), (false, None, Some(3)));
+    }
+
+    #[test]
+    fn a_second_button_or_a_lost_release_cancels_a_stroke() {
+        let mut a = shown(100);
+        let (from, to) = (at(&a, 10, 10), at(&a, 30, 10));
+        button(&mut a, L, from, true);
+        move_to(&mut a, to, Some(L));
+        button(&mut a, R, to, true);
+        assert_eq!((a.hold, ink(&a)), (None, vec![]));
+        button(&mut a, R, to, false);
+        button(&mut a, L, to, false);
+        assert_eq!(ink(&a), []);
+
+        button(&mut a, L, from, true);
+        move_to(&mut a, to, None);
+        assert_eq!((a.hold, ink(&a)), (None, vec![]));
+    }
+
+    #[test]
+    fn a_lost_focus_ends_a_stroke() {
+        let mut a = shown(100);
+        let from = at(&a, 10, 10);
+        press_key(&mut a, VK_SPACE, true);
+        press_key(&mut a, VK_SPACE, false);
+        button(&mut a, L, from, true);
+        press_key(&mut a, VK_SPACE, true);
+        assert!(!ink(&a).is_empty());
+        a.input(&Event::Focus(false));
+        assert_eq!((a.hold, a.space, ink(&a)), (None, false, vec![]));
+    }
+
+    #[test]
+    fn a_press_on_a_scroll_bar_arrow_repeats() {
+        let mut a = shown(800);
+        let area = a.rects.area;
+        let bar = a.scroll.bars(&a.view, 1)[0].expect("a horizontal bar");
+        let arrow = (area.left + bar.rect.right - 8, area.top + bar.rect.top + 8);
+        button(&mut a, L, arrow, true);
+        let first = a.view.scroll_x;
+        assert!(first > 0 && a.hold == Some(Hold::Scroll));
+        a.run_timers(Instant::now() + Duration::from_secs(1));
+        assert_eq!(a.view.scroll_x, 2 * first);
+        button(&mut a, L, arrow, false);
+        assert_eq!((a.hold, a.timers.scroll), (None, None));
+        a.run_timers(Instant::now() + Duration::from_secs(2));
+        assert_eq!(a.view.scroll_x, 2 * first);
+    }
+
+    #[test]
+    fn ctrl_and_the_wheel_zoom_about_the_pointer() {
+        let mut a = shown(800);
+        a.scroll_by(100, 100);
+        let spot = at(&a, 40, 30);
+        roll(&mut a, 1.0, spot, true);
+        assert!(a.view.zoom_pct > 800);
+        let view = a.rects.view;
+        assert_eq!(a.view.screen_to_image(spot.0 - view.left, spot.1 - view.top), (40, 30));
+    }
+
+    #[test]
+    fn parts_of_a_notch_add_up_until_the_wheel_turns() {
+        let mut a = shown(800);
+        a.scroll_by(100, 100);
+        let spot = at(&a, 40, 30);
+        roll(&mut a, 0.5, spot, true);
+        assert_eq!(a.view.zoom_pct, 800);
+        roll(&mut a, 0.5, spot, true);
+        let zoomed = a.view.zoom_pct;
+        assert!(zoomed > 800);
+        roll(&mut a, 0.75, spot, true);
+        roll(&mut a, -0.5, spot, true);
+        roll(&mut a, -0.5, spot, true);
+        assert!(a.view.zoom_pct < zoomed, "the rest of the other direction was kept");
+
+        // Three quarters of a pixel.
+        let part = 1.0 / 128.0;
+        let y = a.view.scroll_y;
+        roll(&mut a, -part, spot, false);
+        roll(&mut a, part, spot, false);
+        assert_eq!(a.view.scroll_y, y);
+        roll(&mut a, part, spot, false);
+        assert_eq!(a.view.scroll_y, y - 1);
+    }
+
+    #[test]
+    fn space_and_the_middle_button_pan() {
+        let mut a = shown(800);
+        let from = at(&a, 20, 20);
+        let to = (from.0 - 30, from.1 - 20);
+        for (with, space) in [(L, true), (M, false)] {
+            let before = (a.view.scroll_x, a.view.scroll_y);
+            move_to(&mut a, from, None);
+            if space {
+                press_key(&mut a, VK_SPACE, true);
+                assert_eq!(a.wanted_pointer().0, Shape::Pan);
+            }
+            button(&mut a, with, from, true);
+            move_to(&mut a, to, Some(with));
+            assert_eq!(a.wanted_pointer().0, Shape::Pan);
+            button(&mut a, with, to, false);
+            press_key(&mut a, VK_SPACE, false);
+            assert_eq!((a.view.scroll_x, a.view.scroll_y), (before.0 + 30, before.1 + 20));
+            assert_eq!((a.hold, ink(&a)), (None, vec![]));
+        }
+    }
+
+    #[test]
+    fn the_pointer_takes_the_shape_of_where_it_is() {
+        let mut a = shown(100);
+        let on = at(&a, 10, 10);
+        move_to(&mut a, on, None);
+        assert_eq!(a.wanted_pointer().0, Shape::Tool(Cursor::Pencil));
+        let off = chrome_at(&a, a.layout.tool(3));
+        move_to(&mut a, off, None);
+        assert_eq!(a.wanted_pointer().0, Shape::Tool(Cursor::Arrow));
+    }
+
+    #[test]
+    fn a_held_slider_follows_the_pointer_anywhere() {
+        let mut a = shown(100);
+        let bar = chrome_at(&a, a.layout.alpha_bar(0));
+        button(&mut a, L, bar, true);
+        move_to(&mut a, (0, 5000), Some(L));
+        assert_eq!(a.editor.colors().primary.alpha(), 0);
+        move_to(&mut a, (5000, 0), Some(L));
+        assert_eq!(a.editor.colors().primary.alpha(), 255);
+        button(&mut a, L, (0, 0), false);
+        assert_eq!(a.hold, None);
+    }
+
+    #[test]
+    fn a_plus_typed_in_a_text_box_arrives_once() {
+        // The picture after a text box takes `events` and is put down.
+        let typed = |events: &dyn Fn(&mut App)| {
+            let mut a = shown(100);
+            let _ = a.editor.select_tool(ToolId::Text);
+            let (from, to) = (at(&a, 5, 5), at(&a, 90, 70));
+            button(&mut a, L, from, true);
+            move_to(&mut a, to, Some(L));
+            button(&mut a, L, to, false);
+            assert!(a.wanted_text_input().is_some());
+            events(&mut a);
+            let _ = a.editor.commit_pending();
+            assert_eq!((a.wanted_text_input(), a.view.zoom_pct), (None, 100));
+            ink(&a)
+        };
+        let once = typed(&|a| a.typed("+"));
+        let keys = typed(&|a| {
+            assert_eq!(press_key(a, VK_ADD, true), None);
+            a.input(&Event::Text("+".to_string()));
+        });
+        assert!(!once.is_empty());
+        assert_eq!(keys, once);
+        assert_eq!(press_key(&mut shown(100), VK_ADD, true), Some(Command::ZoomIn));
     }
 
     #[test]
