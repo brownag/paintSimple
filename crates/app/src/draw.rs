@@ -1,12 +1,12 @@
 //! Windows 98 drawing primitives: bevels, captions and their buttons,
-//! check boxes, radio buttons, focus rectangles and text, drawn into an
-//! off-screen DIB section at the integer UI scale and blitted in one go.
+//! check boxes, radio buttons, focus rectangles and text, drawn into
+//! plain memory at the integer UI scale, for the window to present.
 //! The window frame, the dialogs and the tool windows draw with these.
 //!
 //! Sizes passed to a [`Painter`] are screen pixels except where a
 //! function says "at 100%": pixel art (glyphs, sprites) is enlarged with
 //! nearest-neighbour, each pixel an `s` x `s` block, so it stays crisp.
-//! Text goes through GDI at the window's real DPI.
+//! Text is drawn by [`crate::uitext`] at the window's real DPI.
 //!
 //! The radio button, its dot, the check mark and the slider thumb are
 //! 98.css's pixel art (MIT, Jordan Scales; see THIRD-PARTY-NOTICES.md).
@@ -14,22 +14,16 @@
 //! glyphs and bevel orders were measured from a Windows 98 screenshot
 //! (jspaint's `images/mspaint-win98-reference.png`).
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::marker::PhantomData;
-
-use windows::Win32::Foundation::{RECT, SIZE};
-use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontIndirectW,
-    DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
-    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, FW_BOLD, FW_NORMAL, GdiFlush,
-    GetTextExtentPoint32W, GetTextMetricsW, HBITMAP, HDC, HFONT, HGDIOBJ, IntersectClipRect, LOGFONTW,
-    NONANTIALIASED_QUALITY, SRCCOPY, SelectClipRgn, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
-};
-use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, HICON};
-
 use crate::art::Sprite;
-use crate::shared::{Theme, colorref};
+use crate::shared::Theme;
+use crate::sys::{
+    DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, RECT,
+};
+use crate::uitext::HFONT;
+// Nothing calls most of these until `frame` and `panel` are active; the
+// attribute goes once `panel` compiles.
+#[allow(unused_imports)]
+pub use crate::uitext::{Fonts, char_edges, fonts, measure, measure_wrapped};
 
 pub fn rc(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
     RECT { left, top, right, bottom }
@@ -65,233 +59,37 @@ pub fn scaled(r: RECT, s: i32) -> RECT {
     rc(r.left * s, r.top * s, r.right * s, r.bottom * s)
 }
 
-/// The UI font: 8 pt "Microsoft Sans Serif" at `dpi`, regular or bold
-/// (Windows 98's dialog and caption fonts), and its line height. Fonts
-/// are made once per DPI and kept for the life of the process.
-#[derive(Clone, Copy, Debug)]
-pub struct Fonts {
-    pub normal: HFONT,
-    pub bold: HFONT,
-    /// The regular font's cell height in pixels.
-    pub line: i32,
-}
-
-thread_local! {
-    static FONTS: RefCell<HashMap<u32, Fonts>> = RefCell::new(HashMap::new());
-    /// A memory DC for measuring text outside a paint.
-    static MEASURE_DC: HDC = {
-        // SAFETY: a screen-compatible memory DC, kept for the thread's
-        // life.
-        unsafe { CreateCompatibleDC(None) }
-    };
-}
-
-fn make_font(dpi: u32, bold: bool) -> HFONT {
-    let mut lf = LOGFONTW {
-        lfHeight: -((8 * dpi as i32 + 36) / 72),
-        lfWeight: if bold { FW_BOLD.0 as i32 } else { FW_NORMAL.0 as i32 },
-        lfQuality: NONANTIALIASED_QUALITY,
-        ..Default::default()
-    };
-    for (d, c) in lf.lfFaceName.iter_mut().zip("Microsoft Sans Serif".encode_utf16()) {
-        *d = c;
-    }
-    // SAFETY: `lf` is a valid LOGFONTW.
-    unsafe { CreateFontIndirectW(&lf) }
-}
-
-pub fn fonts(dpi: u32) -> Fonts {
-    let dpi = dpi.max(48);
-    FONTS.with(|f| {
-        *f.borrow_mut().entry(dpi).or_insert_with(|| {
-            let normal = make_font(dpi, false);
-            let bold = make_font(dpi, true);
-            let line = MEASURE_DC.with(|&dc| {
-                let mut tm = TEXTMETRICW::default();
-                // SAFETY: our memory DC; the font is put back out of it.
-                unsafe {
-                    let old = SelectObject(dc, normal.into());
-                    let _ = GetTextMetricsW(dc, &mut tm);
-                    SelectObject(dc, old);
-                }
-                tm.tmHeight
-            });
-            Fonts { normal, bold, line }
-        })
-    })
-}
-
-/// The width and height `text` takes in `font`, `&` mnemonics left out
-/// when `prefix` is set.
-pub fn measure(font: HFONT, text: &str, prefix: bool) -> (i32, i32) {
-    // DrawTextW reads an empty string's dangling pointer: see `text`.
-    if text.is_empty() {
-        return (0, 0);
-    }
-    MEASURE_DC.with(|&dc| {
-        let mut w: Vec<u16> = text.encode_utf16().collect();
-        let mut r = RECT::default();
-        let flags = DT_CALCRECT | DT_SINGLELINE | if prefix { DRAW_TEXT_FORMAT(0) } else { DT_NOPREFIX };
-        // SAFETY: our memory DC; the font is put back out of it; `w` and
-        // `r` are locals.
-        unsafe {
-            let old = SelectObject(dc, font.into());
-            DrawTextW(dc, &mut w, &mut r, flags);
-            SelectObject(dc, old);
-        }
-        (r.right - r.left, r.bottom - r.top)
-    })
-}
-
-/// The x of each character boundary of `text` in `font`: `text.chars()`
-/// plus one entries, the first 0.
-pub fn char_edges(font: HFONT, text: &str) -> Vec<i32> {
-    MEASURE_DC.with(|&dc| {
-        let mut out = vec![0];
-        let mut units: Vec<u16> = Vec::new();
-        // SAFETY: our memory DC; the font is put back out of it; the
-        // slices are locals.
-        unsafe {
-            let old = SelectObject(dc, font.into());
-            for ch in text.chars() {
-                let mut buf = [0u16; 2];
-                units.extend_from_slice(ch.encode_utf16(&mut buf));
-                let mut size = SIZE::default();
-                let _ = GetTextExtentPoint32W(dc, &units, &mut size);
-                out.push(size.cx);
-            }
-            SelectObject(dc, old);
-        }
-        out
-    })
-}
-
-/// Lines of `text` broken to fit `max_w` pixels in `font` (DrawText's
-/// word break), as the rectangle they need.
-pub fn measure_wrapped(font: HFONT, text: &str, max_w: i32) -> (i32, i32) {
-    // DrawTextW reads an empty string's dangling pointer: see `text`.
-    if text.is_empty() {
-        return (0, 0);
-    }
-    MEASURE_DC.with(|&dc| {
-        let mut w: Vec<u16> = text.encode_utf16().collect();
-        let mut r = rc(0, 0, max_w, 0);
-        // SAFETY: our memory DC; the font is put back out of it.
-        unsafe {
-            let old = SelectObject(dc, font.into());
-            DrawTextW(dc, &mut w, &mut r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
-            SelectObject(dc, old);
-        }
-        (r.right - r.left, r.bottom - r.top)
-    })
-}
-
-/// An off-screen 32-bit top-down DIB section, drawn into by the CPU and
-/// by GDI text, then blitted.
+/// Off-screen 32-bit pixels, top-down, rows `w` apart.
+#[derive(Default)]
 pub struct Surface {
-    dc: HDC,
-    bmp: HBITMAP,
-    old: HGDIOBJ,
-    bits: *mut u32,
+    px: Vec<u32>,
     w: i32,
     h: i32,
 }
 
-impl Default for Surface {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Surface {
     pub fn new() -> Self {
-        // SAFETY: a screen-compatible memory DC; freed in drop.
-        let dc = unsafe { CreateCompatibleDC(None) };
-        Self { dc, bmp: HBITMAP::default(), old: HGDIOBJ::default(), bits: std::ptr::null_mut(), w: 0, h: 0 }
+        Self::default()
     }
 
     /// Makes the surface at least `w` x `h`; what it held is lost when it
     /// grows.
-    pub fn reserve(&mut self, w: i32, h: i32) -> bool {
-        if w <= self.w && h <= self.h && !self.bits.is_null() {
-            return true;
+    pub fn reserve(&mut self, w: i32, h: i32) {
+        if w <= self.w && h <= self.h && !self.px.is_empty() {
+            return;
         }
-        self.free();
-        let (w, h) = (w.max(self.w).max(1), h.max(self.h).max(1));
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        // SAFETY: `info` describes a top-down 32-bit DIB; its memory lives
-        // until the bitmap is deleted in `free`, which first selects the
-        // DC's own bitmap back.
-        unsafe {
-            if let Ok(bmp) = CreateDIBSection(Some(self.dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
-                && !bits.is_null()
-            {
-                self.bmp = bmp;
-                self.old = SelectObject(self.dc, bmp.into());
-                self.bits = bits.cast();
-                self.w = w;
-                self.h = h;
-                return true;
-            }
-        }
-        false
+        (self.w, self.h) = (w.max(self.w).max(1), h.max(self.h).max(1));
+        self.px = vec![0; self.w as usize * self.h as usize];
     }
 
-    /// Copies `src` (surface pixels) to `(x, y)` of `to`.
-    pub fn blit(&self, to: HDC, x: i32, y: i32, src: RECT) {
-        // SAFETY: both DCs are valid for the call.
-        let _ = unsafe { BitBlt(to, x, y, width(&src), height(&src), Some(self.dc), src.left, src.top, SRCCOPY) };
+    /// The pixels and the width of their rows.
+    pub fn pixels(&self) -> (&[u32], i32) {
+        (&self.px, self.w)
     }
 
-    /// A painter over the whole surface; `None` if it could not be made.
-    pub fn painter<'a>(&'a mut self, s: i32, t: &'a Theme) -> Option<Painter<'a>> {
-        if self.bits.is_null() {
-            return None;
-        }
-        Some(Painter {
-            bits: self.bits,
-            w: self.w,
-            h: self.h,
-            dc: self.dc,
-            s: s.max(1),
-            t,
-            gdi: true,
-            _surface: PhantomData,
-        })
-    }
-
-    fn free(&mut self) {
-        if !self.bmp.is_invalid() {
-            // SAFETY: restore the DC's original bitmap, then delete ours.
-            unsafe {
-                SelectObject(self.dc, self.old);
-                let _ = DeleteObject(self.bmp.into());
-            }
-            self.bmp = HBITMAP::default();
-            self.bits = std::ptr::null_mut();
-            self.w = 0;
-            self.h = 0;
-        }
-    }
-}
-
-impl Drop for Surface {
-    fn drop(&mut self) {
-        self.free();
-        // SAFETY: created in new, deleted once.
-        let _ = unsafe { DeleteDC(self.dc) };
+    /// A painter over the whole surface.
+    pub fn painter<'a>(&'a mut self, s: i32, t: &'a Theme) -> Painter<'a> {
+        Painter { px: &mut self.px, w: self.w, h: self.h, s: s.max(1), t, clip: None }
     }
 }
 
@@ -392,37 +190,19 @@ pub const CHECK_SIZE: i32 = 13;
 pub const CAPTION_BUTTON: (i32, i32) = (16, 14);
 pub const SMALL_CAPTION_BUTTON: (i32, i32) = (13, 11);
 
-/// Draws into a [`Surface`]. CPU drawing and GDI text interleave: each
-/// CPU access first lets GDI finish what it queued.
+/// Draws into a [`Surface`].
 pub struct Painter<'a> {
-    bits: *mut u32,
+    px: &'a mut [u32],
     w: i32,
     h: i32,
-    dc: HDC,
     /// The UI scale.
     pub s: i32,
     pub t: &'a Theme,
-    /// GDI may have drawing queued into the bitmap.
-    gdi: bool,
-    _surface: PhantomData<&'a mut Surface>,
+    /// What [`text`](Self::text) is limited to.
+    clip: Option<RECT>,
 }
 
 impl Painter<'_> {
-    /// The pixels for the CPU, after GDI has finished its queued work.
-    fn px(&mut self) -> &mut [u32] {
-        if self.gdi {
-            // SAFETY: no arguments; it makes GDI write out what it
-            // queued, so the CPU sees it and GDI's later writes land
-            // after ours.
-            let _ = unsafe { GdiFlush() };
-            self.gdi = false;
-        }
-        // SAFETY: the surface's DIB holds w x h pixels at `bits` for as
-        // long as the surface lives, which this painter borrows mutably;
-        // the slice lives only until the caller's next call.
-        unsafe { std::slice::from_raw_parts_mut(self.bits, (self.w * self.h) as usize) }
-    }
-
     pub fn fill(&mut self, r: RECT, c: u32) {
         let (x0, x1) = (r.left.max(0), r.right.min(self.w));
         let (y0, y1) = (r.top.max(0), r.bottom.min(self.h));
@@ -430,10 +210,9 @@ impl Painter<'_> {
             return;
         }
         let w = self.w;
-        let px = self.px();
         for y in y0..y1 {
             let row = (y * w) as usize;
-            px[row + x0 as usize..row + x1 as usize].fill(c);
+            self.px[row + x0 as usize..row + x1 as usize].fill(c);
         }
     }
 
@@ -604,29 +383,17 @@ impl Painter<'_> {
 
     /// `text` in `r` with DrawText's `flags`, in `color`.
     pub fn text(&mut self, r: RECT, text: &str, font: HFONT, color: u32, flags: DRAW_TEXT_FORMAT) {
-        // An empty slice reaches DrawTextW as a dangling pointer with a
-        // count of 0, which it reads anyway (an access violation).
         if text.is_empty() {
             return;
         }
-        let mut w: Vec<u16> = text.encode_utf16().collect();
-        let mut r = r;
-        // SAFETY: our memory DC; the font stays valid (fonts are kept for
-        // the process's life) and the string and rectangle are locals.
-        unsafe {
-            SelectObject(self.dc, font.into());
-            SetBkMode(self.dc, TRANSPARENT);
-            SetTextColor(self.dc, colorref(color));
-            DrawTextW(self.dc, &mut w, &mut r, flags);
-        }
-        self.gdi = true;
+        let clip = self.clip.unwrap_or(rc(0, 0, self.w, self.h));
+        crate::uitext::draw(self.px, self.w, self.h, clip, r, text, font, color, flags);
     }
 
     /// Copies `w` x `h` pixels, rows `stride` apart in `src`, to `(x, y)`,
     /// clipped to the surface.
     pub fn put(&mut self, x: i32, y: i32, w: i32, h: i32, src: &[u32], stride: usize) {
         let (sw, sh) = (self.w, self.h);
-        let px = self.px();
         for j in 0..h {
             let ty = y + j;
             if ty < 0 || ty >= sh {
@@ -638,28 +405,13 @@ impl Painter<'_> {
             }
             let from = j as usize * stride + (x0 - x) as usize;
             let row = (ty * sw) as usize;
-            px[row + x0 as usize..row + x1 as usize].copy_from_slice(&src[from..from + (x1 - x0) as usize]);
+            self.px[row + x0 as usize..row + x1 as usize].copy_from_slice(&src[from..from + (x1 - x0) as usize]);
         }
     }
 
-    /// Limits GDI drawing (text, icons) to `r`, or lifts the limit.
+    /// Limits text to `r`, or lifts the limit.
     pub fn clip(&mut self, r: Option<RECT>) {
-        // SAFETY: our memory DC; a null region removes the clip.
-        unsafe {
-            SelectClipRgn(self.dc, None);
-            if let Some(r) = r {
-                IntersectClipRect(self.dc, r.left, r.top, r.right, r.bottom);
-            }
-        }
-    }
-
-    /// An icon at `(x, y)`, `size` pixels square, blended over what is
-    /// there.
-    pub fn icon(&mut self, icon: HICON, x: i32, y: i32, size: i32) {
-        // SAFETY: our memory DC; the icon is the caller's, alive for the
-        // call.
-        let _ = unsafe { DrawIconEx(self.dc, x, y, icon, size, size, 0, None, DI_NORMAL) };
-        self.gdi = true;
+        self.clip = r;
     }
 
     /// A label: one line, `&` marking the mnemonic underlined, greyed and
@@ -834,6 +586,8 @@ pub fn mix(a: u32, b: u32, num: i32, den: i32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::art::ICON_16;
+    use crate::shared::CLASSIC_LIGHT;
 
     #[test]
     fn mix_ends_and_middle() {
@@ -870,5 +624,50 @@ mod tests {
             assert!(x + (rows[0].len() as i32) < w - 2, "{g:?} too wide");
             assert!(y + (rows.len() as i32) < h - 2, "{g:?} too tall");
         }
+    }
+
+    /// Shapes land where asked and are cut at the surface's edges, with
+    /// nothing wrapping onto another row.
+    #[test]
+    fn shapes_stay_in_bounds() {
+        let t = &CLASSIC_LIGHT;
+        let mut surface = Surface::new();
+        surface.reserve(24, 20);
+        surface.reserve(8, 8);
+        assert_eq!((surface.pixels().0.len(), surface.pixels().1), (24 * 20, 24));
+        let at = |s: &Surface, x: i32, y: i32| s.pixels().0[(y * s.pixels().1 + x) as usize];
+
+        surface.painter(1, t).raised(rc(2, 3, 10, 9));
+        assert_eq!(at(&surface, 2, 3), t.hilight);
+        assert_eq!(at(&surface, 9, 3), t.dk_shadow);
+        assert_eq!(at(&surface, 2, 8), t.dk_shadow);
+        assert_eq!(at(&surface, 3, 4), t.light);
+        assert_eq!(at(&surface, 8, 7), t.shadow);
+        for y in 0..20 {
+            for x in 0..24 {
+                // The rings leave the face, here still 0.
+                let edge = contains(&rc(2, 3, 10, 9), x, y) && !contains(&rc(4, 5, 8, 7), x, y);
+                assert_eq!(at(&surface, x, y) != 0, edge, "({x}, {y})");
+            }
+        }
+
+        // A 16 x 16 sprite hanging off each edge in turn.
+        for (ox, oy) in [(-5, 2), (17, 2), (4, -5), (4, 13)] {
+            let mut surface = Surface::new();
+            surface.reserve(24, 20);
+            surface.painter(1, t).sprite(&ICON_16, (0, 0, 16, 16), ox, oy, |c| c);
+            for y in 0..20 {
+                for x in 0..24 {
+                    let inside = contains(&xywh(ox, oy, 16, 16), x, y);
+                    let want = if inside { ICON_16.at(x - ox, y - oy) } else { 0 };
+                    assert_eq!(at(&surface, x, y), want, "({x}, {y}) from ({ox}, {oy})");
+                }
+            }
+        }
+
+        // A bevel larger than the surface is cut on every side.
+        surface.painter(2, t).raised(rc(-1, -1, 25, 21));
+        assert_eq!(at(&surface, 0, 0), t.hilight);
+        assert_eq!(at(&surface, 23, 19), t.dk_shadow);
     }
 }
