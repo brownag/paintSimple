@@ -13,72 +13,35 @@
 //! (or the letter alone where the focus takes no text) acts on the
 //! control the label names.
 //!
-//! A dialog runs its own modal loop ([`modal`]) with the main window and
-//! the tool windows disabled. Tool windows ([`open_tool`]) are modeless,
-//! do not take activation from the main window unless a click lands in
-//! a text field, and draw their caption active while the app is.
+//! A dialog is modal. Tool windows are modeless, do not take activation
+//! from the main window unless a click lands in a text field, and draw
+//! their caption active while the app is.
 //!
-//! Re-entrancy: a panel's state sits in a `RefCell`, borrowed while one
-//! of its messages is handled. Work that sends messages back to the
-//! panel or calls into the rest of the app (capturing the mouse, opening
-//! the drop-down list, applying a dialog's choice, a nested message box)
-//! is queued as an [`Op`] and runs after the borrow ends.
+//! Work that needs a window, or calls into the rest of the app (capturing
+//! the pointer, opening the drop-down list, applying a dialog's choice, a
+//! nested message box), is queued as an [`Op`] for the window code.
 
 use std::any::Any;
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
 
 use paint_core::Rect;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-    DwmSetWindowAttribute,
-};
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, DT_END_ELLIPSIS, DT_LEFT, DT_NOCLIP, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    DT_WORDBREAK, EndPaint, GetMonitorInfoW, GetObjectW, InvalidateRect, LOGFONTW, MONITOR_DEFAULTTONEAREST,
-    MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
-};
-use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
-};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture, SetActiveWindow, SetCapture, VIRTUAL_KEY,
-    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F4, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_PRIOR,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCaretBlinkTime, GetClientRect,
-    GetCursorPos, GetMessageW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
-    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_IBEAM, KillTimer, LoadCursorW, MA_ACTIVATE, MA_NOACTIVATE,
-    MINMAXINFO, MSG, PostQuitMessage, RegisterClassExW, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetCursor, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_IME_STARTCOMPOSITION,
-    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCPAINT, WM_PAINT, WM_SETCURSOR,
-    WM_SETFOCUS, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
-};
-use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::art::Sprite;
 use crate::commands::mnemonic;
 use crate::draw::{
     self, ARROW_DOWN, Align, CAPTION_BUTTON, CHECK_SIZE, Caption, Fonts, Glyph, Painter, RADIO_SIZE,
-    SMALL_CAPTION_BUTTON, Surface, contains, height, inset, offset, rc, scaled, width, xywh,
+    SMALL_CAPTION_BUTTON, contains, height, inset, offset, rc, scaled, width, xywh,
+};
+use crate::sys::{
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOCLIP, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HTBOTTOM, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND, RECT, VIRTUAL_KEY, VK_BACK, VK_DELETE, VK_DOWN,
+    VK_END, VK_ESCAPE, VK_F4, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB,
+    VK_UP,
 };
 use crate::widgets::{Filter, ScrollBar, ScrollPart, TextField};
 
 pub const IDOK: u32 = 1;
 pub const IDCANCEL: u32 = 2;
 
-const DIALOG_CLASS: PCWSTR = w!("paintSimple.Dialog");
-const TOOL_CLASS: PCWSTR = w!("paintSimple.Tool");
-const DROP_CLASS: PCWSTR = w!("paintSimple.DropList");
-const CARET_TIMER: usize = 1;
 /// A scroll bar's width and its arrow buttons' height, at 100%.
 const SCROLL_W: i32 = 16;
 /// A combo box's drop-down button's width, at 100%.
@@ -210,7 +173,6 @@ pub enum Kind {
     Button {
         default: bool,
     },
-    #[expect(dead_code, reason = "no dialog uses a check box; the framework draws and runs one")]
     Check {
         checked: bool,
     },
@@ -247,8 +209,6 @@ pub enum Kind {
         art: Art,
     },
     Image(Art),
-    /// A system icon, `size` square at 100%.
-    Icon(windows::Win32::UI::WindowsAndMessaging::HICON, i32),
     /// Drawn and handled by the dialog's [`Logic`]; `fill` makes it
     /// cover the whole content area.
     Custom {
@@ -347,10 +307,6 @@ impl Control {
         Self::new(0, Kind::Image(art), (x, y, w, h), "")
     }
 
-    pub fn icon(icon: windows::Win32::UI::WindowsAndMessaging::HICON, (x, y): (i32, i32), size: i32) -> Self {
-        Self::new(0, Kind::Icon(icon, size), (x, y, size, size), "")
-    }
-
     pub fn custom(id: u32, r: (i32, i32, i32, i32), focusable: bool) -> Self {
         Self::new(id, Kind::Custom { focusable, fill: false }, r, "")
     }
@@ -370,7 +326,7 @@ impl Control {
     }
 
     fn interactive(&self) -> bool {
-        !matches!(self.kind, Kind::Label { .. } | Kind::Group | Kind::Separator | Kind::Image(_) | Kind::Icon(..))
+        !matches!(self.kind, Kind::Label { .. } | Kind::Group | Kind::Separator | Kind::Image(_))
     }
 
     fn takes_text(&self) -> bool {
@@ -821,6 +777,8 @@ struct Drop {
     hover: Option<usize>,
     bar: ScrollBar,
     line: i32,
+    /// The list's size in pixels.
+    size: (i32, i32),
     /// The thumb held: position and pointer y it started at.
     thumb: Option<(i32, i32)>,
 }
@@ -837,6 +795,7 @@ enum Op {
     ReturnFocus,
     Resize,
     Caret(bool),
+    Repaint(HWND),
 }
 
 struct Panel {
@@ -854,59 +813,14 @@ struct Panel {
     /// A dialog's modal loop ends.
     done: bool,
     caret_on: bool,
-    high_surrogate: Option<u16>,
     /// The client area's size in pixels.
     size: (i32, i32),
-}
-
-/// An open panel: its window, its tool-window name (empty for a
-/// dialog), kept outside its state so finding it never needs a borrow.
-struct Entry {
-    hwnd: HWND,
-    key: &'static str,
-    cell: Rc<RefCell<Panel>>,
-}
-
-thread_local! {
-    static PANELS: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
-    static SURFACE: RefCell<Surface> = RefCell::new(Surface::new());
-    static REGISTERED: Cell<bool> = const { Cell::new(false) };
-}
-
-fn lookup(hwnd: HWND) -> Option<Rc<RefCell<Panel>>> {
-    PANELS.with(|p| p.borrow().iter().find(|e| e.hwnd == hwnd).map(|e| e.cell.clone()))
-}
-
-fn remove(hwnd: HWND) -> Option<Rc<RefCell<Panel>>> {
-    PANELS.with(|p| {
-        let mut p = p.borrow_mut();
-        let i = p.iter().position(|e| e.hwnd == hwnd)?;
-        Some(p.remove(i).cell)
-    })
+    // ponytail: this panel only; SDL's clipboard in milestone 4
+    clipboard: String,
 }
 
 fn scale_for(dpi: u32) -> i32 {
     (((dpi + 48) / 96) as i32).max(1)
-}
-
-fn key_down(vk: VIRTUAL_KEY) -> bool {
-    // SAFETY: reads this thread's keyboard state.
-    unsafe { GetKeyState(vk.0 as i32) < 0 }
-}
-
-fn point_from(lp: LPARAM) -> (i32, i32) {
-    ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32)
-}
-
-/// Queues a repaint of panel `hwnd`. Sends no message, so it is safe
-/// while the app state is borrowed.
-pub fn invalidate_window(hwnd: HWND) {
-    invalidate(hwnd);
-}
-
-fn invalidate(hwnd: HWND) {
-    // SAFETY: only queues a WM_PAINT; a stale handle fails harmlessly.
-    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
 }
 
 impl Panel {
@@ -1027,7 +941,7 @@ impl Panel {
         }
     }
 
-    fn mouse_down(&mut self, x: i32, y: i32, double: bool) {
+    fn mouse_down(&mut self, x: i32, y: i32, double: bool, shift: bool) {
         self.caret_on = true;
         if self.drop.is_some() {
             self.ops.push(Op::CloseDrop);
@@ -1059,7 +973,6 @@ impl Panel {
             Kind::Edit { .. } | Kind::Combo { .. } => {
                 self.take_focus(i);
                 let k = self.text_index(i, x);
-                let shift = key_down(VK_SHIFT);
                 if let Some(f) = self.field_mut(i) {
                     if double { f.select_word(k) } else { f.move_to(k, shift) }
                 }
@@ -1186,11 +1099,10 @@ impl Panel {
 
     // ---- Keyboard.
 
-    fn key(&mut self, vk: VIRTUAL_KEY, alt: bool) -> bool {
+    fn key(&mut self, vk: VIRTUAL_KEY, alt: bool, ctrl: bool, shift: bool) -> bool {
         self.caret_on = true;
-        let (ctrl, shift) = (key_down(VK_CONTROL), key_down(VK_SHIFT));
         if self.drop.is_some() {
-            return self.drop_key(vk, alt);
+            return self.drop_key(vk, alt, ctrl, shift);
         }
         let focus = self.form.focus;
         let combo = focus.filter(|&i| matches!(self.form.controls[i].kind, Kind::Combo { .. }));
@@ -1333,8 +1245,10 @@ impl Panel {
 
     fn edit_key(&mut self, i: usize, vk: VIRTUAL_KEY, ctrl: bool, shift: bool) -> bool {
         let id = self.form.controls[i].id;
-        let hwnd = self.form.hwnd;
-        let Some(f) = self.field_mut(i) else { return false };
+        // Borrowed from the form alone, so that the clipboard stays free.
+        let (Kind::Edit { field: f, .. } | Kind::Combo { field: f, .. }) = &mut self.form.controls[i].kind else {
+            return false;
+        };
         let changed = match vk {
             VK_LEFT => {
                 f.left(shift, ctrl);
@@ -1355,31 +1269,31 @@ impl Panel {
             }
             VK_BACK => f.backspace(),
             VK_DELETE if shift => {
-                set_clipboard_text(hwnd, &f.selected());
+                set_clipboard_text(&mut self.clipboard, &f.selected());
                 f.delete()
             }
             VK_DELETE => f.delete(),
             VK_INSERT if ctrl => {
-                set_clipboard_text(hwnd, &f.selected());
+                set_clipboard_text(&mut self.clipboard, &f.selected());
                 false
             }
-            VK_INSERT if shift => f.insert(&clipboard_text(hwnd)),
+            VK_INSERT if shift => f.insert(&self.clipboard),
             _ if ctrl && vk.0 == u16::from(b'A') => {
                 f.select_all();
                 false
             }
             _ if ctrl && vk.0 == u16::from(b'C') => {
-                set_clipboard_text(hwnd, &f.selected());
+                set_clipboard_text(&mut self.clipboard, &f.selected());
                 false
             }
             _ if ctrl && vk.0 == u16::from(b'X') => {
                 let sel = f.selected();
                 if !sel.is_empty() {
-                    set_clipboard_text(hwnd, &sel);
+                    set_clipboard_text(&mut self.clipboard, &sel);
                 }
                 f.delete()
             }
-            _ if ctrl && vk.0 == u16::from(b'V') => f.insert(&clipboard_text(hwnd)),
+            _ if ctrl && vk.0 == u16::from(b'V') => f.insert(&self.clipboard),
             _ => return false,
         };
         self.form.fix_scroll(i);
@@ -1389,18 +1303,8 @@ impl Panel {
         true
     }
 
-    fn char(&mut self, unit: u16) {
+    fn char(&mut self, ch: char) {
         self.caret_on = true;
-        let ch = if (0xD800..0xDC00).contains(&unit) {
-            self.high_surrogate = Some(unit);
-            return;
-        } else if (0xDC00..0xE000).contains(&unit) {
-            let Some(hi) = self.high_surrogate.take() else { return };
-            char::decode_utf16([hi, unit]).next().and_then(Result::ok)
-        } else {
-            char::from_u32(u32::from(unit))
-        };
-        let Some(ch) = ch else { return };
         if (ch as u32) < 0x20 || ch == '\u{7F}' {
             return;
         }
@@ -1495,7 +1399,7 @@ impl Panel {
         }
     }
 
-    fn drop_key(&mut self, vk: VIRTUAL_KEY, alt: bool) -> bool {
+    fn drop_key(&mut self, vk: VIRTUAL_KEY, alt: bool, ctrl: bool, shift: bool) -> bool {
         let Some(d) = &mut self.drop else { return false };
         let n = d.bar.total;
         let cur = d.hover.map_or(-1, |k| k as i32);
@@ -1511,7 +1415,7 @@ impl Panel {
             }
             VK_TAB => {
                 self.drop_choose();
-                self.form.tab(key_down(VK_SHIFT));
+                self.form.tab(shift);
                 return true;
             }
             VK_UP => cur - 1,
@@ -1522,15 +1426,14 @@ impl Panel {
             VK_END => n - 1,
             _ => {
                 let i = d.ctl;
-                return self.form.controls[i].takes_text()
-                    && self.edit_key(i, vk, key_down(VK_CONTROL), key_down(VK_SHIFT));
+                return self.form.controls[i].takes_text() && self.edit_key(i, vk, ctrl, shift);
             }
         };
         if n > 0 {
             let to = to.clamp(0, n - 1);
             d.hover = Some(to as usize);
             d.bar.show(to);
-            invalidate(d.hwnd);
+            self.ops.push(Op::Repaint(d.hwnd));
         }
         true
     }
@@ -1544,7 +1447,7 @@ impl Panel {
         {
             d.hover = Some(k);
             d.bar.show(k as i32);
-            invalidate(hwnd);
+            self.ops.push(Op::Repaint(hwnd));
         }
     }
 
@@ -1559,12 +1462,10 @@ impl Panel {
         true
     }
 
-    fn drop_mouse(&mut self, msg: u32, x: i32, y: i32) {
+    fn drop_mouse(&mut self, m: Mouse, x: i32, y: i32) {
         let s = self.s();
         let Some(d) = &mut self.drop else { return };
-        let mut r = RECT::default();
-        // SAFETY: `r` is a local; the list is our window.
-        let _ = unsafe { GetClientRect(d.hwnd, &mut r) };
+        let r = rc(0, 0, d.size.0, d.size.1);
         let inner = inset(r, s);
         let need_bar = d.bar.total > d.bar.page;
         let lines = if need_bar { rc(inner.left, inner.top, inner.right - SCROLL_W * s, inner.bottom) } else { inner };
@@ -1573,8 +1474,8 @@ impl Panel {
             (y >= lines.top && y < lines.bottom && k < d.bar.total).then_some(k as usize)
         };
         let hwnd = d.hwnd;
-        match msg {
-            WM_MOUSEMOVE => {
+        match m {
+            Mouse::Move => {
                 if let Some((from, y0)) = d.thumb {
                     let pos = d.bar.drag(from, y - y0, height(&inner), SCROLL_W * s);
                     d.bar.set_pos(pos);
@@ -1583,9 +1484,9 @@ impl Panel {
                 {
                     d.hover = Some(k);
                 }
-                invalidate(hwnd);
+                self.ops.push(Op::Repaint(hwnd));
             }
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            Mouse::Down | Mouse::DoubleClick => {
                 if !contains(&r, x, y) {
                     self.ops.push(Op::CloseDrop);
                     return;
@@ -1600,9 +1501,9 @@ impl Panel {
                 } else if let Some(k) = row(y, d) {
                     d.hover = Some(k);
                 }
-                invalidate(hwnd);
+                self.ops.push(Op::Repaint(hwnd));
             }
-            WM_LBUTTONUP => {
+            Mouse::Up => {
                 if d.thumb.take().is_some() {
                     return;
                 }
@@ -1610,14 +1511,13 @@ impl Panel {
                     self.drop_choose();
                 }
             }
-            _ => {}
         }
     }
 
     fn drop_wheel(&mut self, delta: i32) {
         if let Some(d) = &mut self.drop {
             d.bar.set_pos(d.bar.pos - delta / 40);
-            invalidate(d.hwnd);
+            self.ops.push(Op::Repaint(d.hwnd));
         }
     }
 
@@ -1629,14 +1529,13 @@ impl Panel {
         let whole = rc(0, 0, self.size.0, self.size.1);
         p.fill(whole, t.face);
         p.window_edge(whole);
-        let active = if self.spec.style.is_tool() { crate::frame::app_active() } else { self.active };
         let close = self.close_rect();
         let (_, glyph) = self.spec.style.close_button();
         let pressed = self.press == Some(Press::Close(true));
         let caption = Caption {
             rect: self.caption_rect(),
             title: &self.spec.title,
-            active,
+            active: self.active,
             icon: None,
             buttons: vec![(glyph, close, pressed)],
         };
@@ -1661,7 +1560,7 @@ impl Panel {
         let focused = self.show_focus() && self.form.focus == Some(i);
         let pressed = self.press == Some(Press::Control(i, true)) || self.key_press == Some(i);
         let r = self.form.rect(i);
-        let caret = focused && self.caret_on && (self.has_focus || crate::ui::noactivate());
+        let caret = focused && self.caret_on && self.has_focus;
         let c = &self.form.controls[i];
         match &c.kind {
             Kind::Label { align, wrap } => {
@@ -1764,7 +1663,6 @@ impl Panel {
                 art.draw(p, x, y, c.enabled);
             }
             Kind::Image(art) => art.draw(p, r.left, r.top, c.enabled),
-            Kind::Icon(icon, size) => p.icon(*icon, r.left, r.top, size * s),
             Kind::Custom { .. } => {
                 let id = c.id;
                 self.logic.paint(p, &self.form, id, r);
@@ -1928,112 +1826,14 @@ fn jump(items: &[String], cur: Option<usize>, ch: char) -> Option<usize> {
 
 // ---- Clipboard text.
 
-const CF_UNICODETEXT: u32 = 13;
-
-fn clipboard_text(hwnd: HWND) -> String {
-    let mut out = String::new();
-    // SAFETY: the clipboard is opened and closed here; the data handle is
-    // locked only while its text is read, up to its terminating NUL.
-    unsafe {
-        if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() || OpenClipboard(Some(hwnd)).is_err() {
-            return out;
-        }
-        if let Ok(h) = GetClipboardData(CF_UNICODETEXT) {
-            let g = windows::Win32::Foundation::HGLOBAL(h.0);
-            let p = GlobalLock(g).cast::<u16>();
-            if !p.is_null() {
-                let mut n = 0;
-                while *p.add(n) != 0 {
-                    n += 1;
-                }
-                out = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
-                let _ = GlobalUnlock(g);
-            }
-        }
-        let _ = CloseClipboard();
-    }
-    // A single-line field takes the first line.
-    out.lines().next().unwrap_or("").to_string()
-}
-
-fn set_clipboard_text(hwnd: HWND, text: &str) {
-    if text.is_empty() {
-        return;
-    }
-    let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: the clipboard is opened and closed here; the memory is
-    // filled within its size while locked, and handed to the clipboard,
-    // which owns it from then on (it is freed here only if that fails).
-    unsafe {
-        if OpenClipboard(Some(hwnd)).is_err() {
-            return;
-        }
-        let _ = EmptyClipboard();
-        if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2) {
-            let p = GlobalLock(g).cast::<u16>();
-            if !p.is_null() {
-                std::ptr::copy_nonoverlapping(units.as_ptr(), p, units.len());
-                let _ = GlobalUnlock(g);
-                if SetClipboardData(CF_UNICODETEXT, Some(windows::Win32::Foundation::HANDLE(g.0))).is_err() {
-                    let _ = windows::Win32::Foundation::GlobalFree(Some(g));
-                }
-            }
-        }
-        let _ = CloseClipboard();
+/// Copies `text`; an empty selection leaves what was copied before.
+fn set_clipboard_text(clipboard: &mut String, text: &str) {
+    if !text.is_empty() {
+        *clipboard = text.into();
     }
 }
 
 // ---- Windows.
-
-fn register() {
-    if REGISTERED.replace(true) {
-        return;
-    }
-    // SAFETY: class structs are locals; names are static strings.
-    unsafe {
-        let hinst = GetModuleHandleW(None).unwrap_or_default();
-        let arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
-        for (class, proc_) in
-            [(DIALOG_CLASS, panel_proc as _), (TOOL_CLASS, panel_proc as _), (DROP_CLASS, drop_proc as _)]
-        {
-            let wc = WNDCLASSEXW {
-                cbSize: size_of::<WNDCLASSEXW>() as u32,
-                style: CS_DBLCLKS,
-                lpfnWndProc: Some(proc_),
-                hInstance: hinst.into(),
-                hCursor: arrow,
-                lpszClassName: class,
-                ..Default::default()
-            };
-            RegisterClassExW(&wc);
-        }
-    }
-}
-
-fn set_dwm(hwnd: HWND) {
-    let off = DWMNCRP_DISABLED;
-    let square = DWMWCP_DONOTROUND;
-    // SAFETY: our own window; each value is a local of the attribute's
-    // type and size.
-    unsafe {
-        let _ =
-            DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, (&raw const off).cast(), size_of_val(&off) as u32);
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&raw const square).cast(),
-            size_of_val(&square) as u32,
-        );
-    }
-}
-
-/// The work area of the monitor `hwnd` is on.
-fn work_area(hwnd: HWND) -> RECT {
-    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-    // SAFETY: `mi` is a local with its size set.
-    let _ = unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi) };
-    mi.rcWork
-}
 
 /// `(x, y)` moved so a `w` x `h` window fits in `area` where it can.
 fn fit(x: i32, y: i32, w: i32, h: i32, area: RECT) -> (i32, i32) {
@@ -2042,409 +1842,11 @@ fn fit(x: i32, y: i32, w: i32, h: i32, area: RECT) -> (i32, i32) {
     (x, y)
 }
 
-/// Creates a panel's window, hidden; `pos` is its top-left on screen,
-/// or `None` to centre it on `owner`.
-fn create(
-    owner: HWND,
-    spec: Spec,
-    controls: Vec<Control>,
-    focus: Option<u32>,
-    logic: Box<dyn Logic>,
-    key: &'static str,
-    pos: Option<(i32, i32)>,
-) -> Option<HWND> {
-    register();
-    // SAFETY: plain query; 0 for a null owner falls back to 96 below.
-    let dpi = unsafe { GetDpiForWindow(owner) };
-    let s = scale_for(if dpi == 0 { 96 } else { dpi });
-    let mut form = Form::new(controls, s);
-    let (w, h) = Panel::window_size(spec.style, spec.size, s);
-    let mut or = RECT::default();
-    // SAFETY: `or` is a local.
-    let _ = unsafe { GetWindowRect(owner, &mut or) };
-    let area = work_area(owner);
-    let (x, y) = match pos {
-        Some(p) => p,
-        None => ((or.left + or.right - w) / 2, (or.top + or.bottom - h) / 2),
-    };
-    let (x, y) = fit(x, y, w, h, area);
-    let (class, mut ex, mut style) = match spec.style {
-        Style::Dialog => (DIALOG_CLASS, WINDOW_EX_STYLE(0), WS_POPUP),
-        Style::Tool => (TOOL_CLASS, WS_EX_TOOLWINDOW, WS_POPUP),
-        Style::ToolSizable => (TOOL_CLASS, WS_EX_TOOLWINDOW, WS_POPUP | WS_THICKFRAME),
-    };
-    if crate::ui::topmost() {
-        ex |= WS_EX_TOPMOST;
-    }
-    style |= WINDOW_STYLE(0);
-    let title = HSTRING::from(spec.title.as_str());
-    // SAFETY: a registered class; the title lives until the call returns.
-    // Messages sent during creation find no panel and take the default
-    // paths.
-    let hwnd = unsafe {
-        CreateWindowExW(
-            ex,
-            class,
-            &title,
-            style,
-            x,
-            y,
-            w,
-            h,
-            Some(owner),
-            None,
-            Some(GetModuleHandleW(None).unwrap_or_default().into()),
-            None,
-        )
-    }
-    .ok()?;
-    set_dwm(hwnd);
-    form.hwnd = hwnd;
-    let mut panel = Panel {
-        spec,
-        form,
-        logic,
-        active: false,
-        has_focus: false,
-        press: None,
-        key_press: None,
-        drop: None,
-        ops: Vec::new(),
-        done: false,
-        caret_on: true,
-        high_surrogate: None,
-        size: (w, h),
-    };
-    panel.layout();
-    let first = focus.and_then(|id| panel.form.index(id));
-    match first {
-        Some(i) => panel.form.focus_select(i),
-        None => {
-            if panel.form.controls.iter().any(|c| !c.no_focus && c.interactive()) {
-                panel.form.tab(false);
-            }
-        }
-    }
-    PANELS.with(|p| p.borrow_mut().push(Entry { hwnd, key, cell: Rc::new(RefCell::new(panel)) }));
-    Some(hwnd)
-}
-
-/// Runs a modal dialog over `owner` until its logic closes it, and gives
-/// the logic back. `focus` names the control that starts with the focus
-/// (else the first tab stop).
-pub fn modal<L: Logic>(owner: HWND, spec: Spec, controls: Vec<Control>, focus: Option<u32>, logic: L) -> L {
-    let Some(hwnd) = create(owner, spec, controls, focus, Box::new(logic), "", None) else {
-        panic!("could not create a dialog window");
-    };
-    let noactivate = crate::ui::noactivate();
-    let mut disabled = Vec::new();
-    for w in std::iter::once(owner).chain(tool_windows()) {
-        // SAFETY: our own windows; disabling sends WM_ENABLE, handled
-        // without panel state.
-        unsafe {
-            if IsWindowEnabled(w).as_bool() {
-                let _ = EnableWindow(w, false);
-                disabled.push(w);
-            }
-        }
-    }
-    // SAFETY: our own window.
-    let _ = unsafe { ShowWindow(hwnd, if noactivate { SW_SHOWNOACTIVATE } else { SW_SHOW }) };
-    let mut msg = MSG::default();
-    loop {
-        if lookup(hwnd).is_none_or(|c| c.try_borrow().map(|p| p.done).unwrap_or(false)) {
-            break;
-        }
-        // SAFETY: the standard loop; `msg` is a local.
-        let r = unsafe { GetMessageW(&mut msg, None, 0, 0) };
-        if r.0 == 0 {
-            // WM_QUIT: hand it on to the main loop.
-            // SAFETY: no pointers.
-            unsafe { PostQuitMessage(msg.wParam.0 as i32) };
-            break;
-        }
-        if r.0 == -1 {
-            break;
-        }
-        // SAFETY: a message from GetMessageW.
-        unsafe {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
-    // The owner is enabled again before the dialog goes, so Windows
-    // gives it the activation.
-    for w in disabled.into_iter().rev() {
-        // SAFETY: our own windows.
-        let _ = unsafe { EnableWindow(w, true) };
-    }
-    close_drop(hwnd);
-    // SAFETY: our own window.
-    let _ = unsafe { DestroyWindow(hwnd) };
-    let cell = remove(hwnd).expect("the dialog's state");
-    let panel = Rc::try_unwrap(cell).ok().expect("no other reference to a closed dialog").into_inner();
-    *panel.logic.into_any().downcast::<L>().expect("the dialog's own logic")
-}
-
-/// Opens a tool window named `key` at screen position `pos`, without
-/// activating it.
-pub fn open_tool(
-    owner: HWND,
-    key: &'static str,
-    spec: Spec,
-    controls: Vec<Control>,
-    logic: Box<dyn Logic>,
-    pos: (i32, i32),
-) -> Option<HWND> {
-    if let Some(h) = tool(key) {
-        return Some(h);
-    }
-    let hwnd = create(owner, spec, controls, None, logic, key, Some(pos))?;
-    if let Some(c) = lookup(hwnd) {
-        c.borrow_mut().form.focus = None;
-    }
-    // SAFETY: our own window.
-    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
-    Some(hwnd)
-}
-
-/// The tool window named `key`, if it is open.
-pub fn tool(key: &str) -> Option<HWND> {
-    PANELS.with(|p| p.borrow().iter().find(|e| !e.key.is_empty() && e.key == key).map(|e| e.hwnd))
-}
-
-pub fn tool_windows() -> Vec<HWND> {
-    PANELS.with(|p| p.borrow().iter().filter(|e| !e.key.is_empty()).map(|e| e.hwnd).collect())
-}
-
-pub fn is_tool_window(hwnd: HWND) -> bool {
-    !hwnd.is_invalid() && tool_windows().contains(&hwnd)
-}
-
-/// Closes the tool window named `key`; its logic hears nothing.
-pub fn close_tool(key: &str) {
-    if let Some(h) = tool(key) {
-        close_drop(h);
-        remove(h);
-        // SAFETY: our own window; its state is gone, so its last messages
-        // take the default paths.
-        let _ = unsafe { DestroyWindow(h) };
-    }
-}
-
 /// The logic in `logic`, as its own type `L`. Through the trait object:
 /// `logic.as_any_mut()` would pick `AsAny`'s blanket impl for the Box
 /// itself, and no downcast would match (pinned by a test).
 fn downcast<L: Logic>(logic: &mut Box<dyn Logic>) -> Option<&mut L> {
     (**logic).as_any_mut().downcast_mut::<L>()
-}
-
-/// Runs `f` on an open tool window's logic and controls, then repaints
-/// it. `None` if it is not open, or busy with a message of its own.
-pub fn with_tool<L: Logic, R>(key: &str, f: impl FnOnce(&mut L, &mut Form) -> R) -> Option<R> {
-    let hwnd = tool(key)?;
-    let cell = lookup(hwnd)?;
-    let r = {
-        let mut p = cell.try_borrow_mut().ok()?;
-        let p = &mut *p;
-        let logic = downcast::<L>(&mut p.logic)?;
-        let r = f(logic, &mut p.form);
-        if p.form.resize.is_some() {
-            p.ops.push(Op::Resize);
-        }
-        r
-    };
-    run_ops(hwnd, &cell);
-    invalidate(hwnd);
-    Some(r)
-}
-
-/// Gives the activation back to the main window if tool window `hwnd`
-/// has it: after a choice in the Fonts toolbar, typing goes on in the
-/// picture.
-pub fn give_back_focus(hwnd: HWND) {
-    let main = crate::ui::main_window();
-    // SAFETY: our own windows; activation stays in the app.
-    unsafe {
-        if GetFocus() == hwnd && !main.is_invalid() {
-            let _ = SetActiveWindow(main);
-        }
-    }
-}
-
-/// Runs `f` on the controls of panel `hwnd` (a dialog or a tool window),
-/// then repaints it; `None` if it is gone or busy.
-pub fn with_form<R>(hwnd: HWND, f: impl FnOnce(&mut Form) -> R) -> Option<R> {
-    let cell = lookup(hwnd)?;
-    let r = f(&mut cell.try_borrow_mut().ok()?.form);
-    run_ops(hwnd, &cell);
-    invalidate(hwnd);
-    Some(r)
-}
-
-/// The app's activation changed: tool windows repaint their captions.
-pub fn app_activation_changed() {
-    for h in tool_windows() {
-        invalidate(h);
-    }
-}
-
-/// Repaints every panel, as after a theme change.
-pub fn repaint_all() {
-    let all: Vec<HWND> = PANELS.with(|p| p.borrow().iter().map(|e| e.hwnd).collect());
-    for h in all {
-        invalidate(h);
-    }
-}
-
-/// The window rectangle of the tool window named `key`.
-pub fn tool_rect(key: &str) -> Option<RECT> {
-    let h = tool(key)?;
-    let mut r = RECT::default();
-    // SAFETY: `r` is a local.
-    unsafe { GetWindowRect(h, &mut r) }.ok()?;
-    Some(r)
-}
-
-fn close_drop(hwnd: HWND) {
-    let Some(cell) = lookup(hwnd) else { return };
-    let drop = cell.try_borrow_mut().ok().and_then(|mut p| p.drop.take());
-    if let Some(d) = drop {
-        // SAFETY: our own windows; the list's state is already gone, so
-        // the messages these send find nothing to do.
-        unsafe {
-            let _ = ReleaseCapture();
-            let _ = DestroyWindow(d.hwnd);
-        }
-        invalidate(hwnd);
-    }
-}
-
-fn open_drop(hwnd: HWND, cell: &Rc<RefCell<Panel>>, i: usize) {
-    if cell.borrow().drop.is_some() {
-        close_drop(hwnd);
-        return;
-    }
-    let (r, line, rows, n, sel, s) = {
-        let p = cell.borrow();
-        let Kind::Combo { items, rows, .. } = &p.form.controls[i].kind else { return };
-        let sel = p.combo_sel(i);
-        (p.form.rect(i), p.form.fonts.line, *rows, items.len() as i32, sel, p.s())
-    };
-    if n == 0 {
-        return;
-    }
-    let shown = n.min(rows.max(1));
-    let (w, h) = (width(&r), shown * line + 2 * s);
-    let mut pt = POINT { x: r.left, y: r.bottom };
-    // SAFETY: `pt` is a local.
-    let _ = unsafe { ClientToScreen(hwnd, &mut pt) };
-    let area = work_area(hwnd);
-    let y = if pt.y + h > area.bottom { pt.y - height(&r) - h } else { pt.y };
-    let mut ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
-    ex |= WINDOW_EX_STYLE(0);
-    // SAFETY: a registered class; owned by the panel. Messages sent during
-    // creation find no list state yet and take the default paths.
-    let Ok(list) = (unsafe {
-        CreateWindowExW(
-            ex,
-            DROP_CLASS,
-            None,
-            WS_POPUP,
-            pt.x,
-            y,
-            w,
-            h,
-            Some(hwnd),
-            None,
-            Some(GetModuleHandleW(None).unwrap_or_default().into()),
-            None,
-        )
-    }) else {
-        return;
-    };
-    set_dwm(list);
-    {
-        let mut p = cell.borrow_mut();
-        let mut bar = ScrollBar { pos: 0, page: shown, total: n };
-        if let Some(k) = sel {
-            bar.show(k as i32);
-        }
-        p.drop = Some(Drop { hwnd: list, ctl: i, hover: sel, bar, line, thumb: None });
-    }
-    // SAFETY: our own windows. The capture brings clicks outside the list
-    // here, which close it.
-    unsafe {
-        let _ = ShowWindow(list, SW_SHOWNOACTIVATE);
-        SetCapture(list);
-    }
-    invalidate(hwnd);
-}
-
-fn run_ops(hwnd: HWND, cell: &Rc<RefCell<Panel>>) {
-    loop {
-        let ops = match cell.try_borrow_mut() {
-            Ok(mut p) => std::mem::take(&mut p.ops),
-            Err(_) => return,
-        };
-        if ops.is_empty() {
-            return;
-        }
-        for op in ops {
-            match op {
-                // SAFETY: our own window.
-                Op::Capture => unsafe {
-                    SetCapture(hwnd);
-                },
-                // SAFETY: no arguments; the WM_CAPTURECHANGED it sends finds
-                // no press left.
-                Op::Release => unsafe {
-                    let _ = ReleaseCapture();
-                },
-                Op::OpenDrop(i) => open_drop(hwnd, cell, i),
-                Op::CloseDrop => close_drop(hwnd),
-                Op::Close => {
-                    let key = PANELS.with(|p| p.borrow().iter().find(|e| e.hwnd == hwnd).map(|e| e.key));
-                    if let Some(key) = key.filter(|k| !k.is_empty()) {
-                        close_tool(key);
-                        return;
-                    }
-                    if let Ok(mut p) = cell.try_borrow_mut() {
-                        p.done = true;
-                    }
-                }
-                Op::Later(f) => f(),
-                Op::ReturnFocus => give_back_focus(hwnd),
-                Op::Resize => {
-                    let size = cell.try_borrow_mut().ok().and_then(|mut p| {
-                        let (w, h) = p.form.resize.take()?;
-                        p.spec.size = (w, h);
-                        Some(Panel::window_size(p.spec.style, (w, h), p.s()))
-                    });
-                    if let Some((w, h)) = size {
-                        let mut r = RECT::default();
-                        // SAFETY: our own window; WM_SIZE is handled after
-                        // this borrow ended.
-                        unsafe {
-                            let _ = GetWindowRect(hwnd, &mut r);
-                            let (x, y) = fit(r.left, r.top, w, h, work_area(hwnd));
-                            let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-                        }
-                    }
-                }
-                Op::Caret(on) => {
-                    // SAFETY: our own window's timer.
-                    unsafe {
-                        if on {
-                            SetTimer(Some(hwnd), CARET_TIMER, GetCaretBlinkTime(), None);
-                        } else {
-                            let _ = KillTimer(Some(hwnd), CARET_TIMER);
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// `HT*` for a client point of a sizable tool window's border.
@@ -2464,320 +1866,6 @@ fn sizing_hit(x: i32, y: i32, w: i32, h: i32, b: i32, corner: i32) -> Option<u32
         _ if left => HTLEFT,
         _ => HTRIGHT,
     })
-}
-
-extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    // SAFETY: the default handler, with the message as received.
-    let default = || unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
-    let Some(cell) = lookup(hwnd) else { return default() };
-    let result = match cell.try_borrow_mut() {
-        Ok(mut p) => handle(&mut p, hwnd, msg, wp, lp),
-        Err(_) => None,
-    };
-    run_ops(hwnd, &cell);
-    match result {
-        Some(r) => r,
-        None => default(),
-    }
-}
-
-/// A panel's messages; `None` sends one on to the default handler.
-fn handle(p: &mut Panel, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
-    let done = |p: &mut Panel| {
-        invalidate(p.form.hwnd);
-        Some(LRESULT(0))
-    };
-    match msg {
-        WM_NCCALCSIZE if wp.0 != 0 => Some(LRESULT(0)),
-        WM_NCPAINT => Some(LRESULT(0)),
-        WM_ERASEBKGND => Some(LRESULT(1)),
-        WM_NCHITTEST => {
-            let mut pt = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
-            // SAFETY: `pt` is a local.
-            let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
-            let (x, y) = (pt.x, pt.y);
-            let s = p.s();
-            if p.spec.style == Style::ToolSizable {
-                let b = p.spec.style.border() * s;
-                if let Some(ht) = sizing_hit(x, y, p.size.0, p.size.1, b, (15 + 4) * s) {
-                    return Some(LRESULT(ht as isize));
-                }
-            }
-            if contains(&p.caption_rect(), x, y) && !(p.spec.can_close && contains(&p.close_rect(), x, y)) {
-                return Some(LRESULT(HTCAPTION as isize));
-            }
-            Some(LRESULT(HTCLIENT as isize))
-        }
-        // A double-click on the caption would maximise.
-        WM_NCLBUTTONDBLCLK => Some(LRESULT(0)),
-        WM_NCACTIVATE => {
-            let on = wp.0 != 0;
-            if p.spec.style.is_tool() {
-                let other = HWND(lp.0 as *mut _);
-                crate::frame::activation_changed(on, other);
-            } else {
-                p.active = on;
-            }
-            invalidate(hwnd);
-            Some(LRESULT(1))
-        }
-        WM_ACTIVATE if wp.0 & 0xFFFF == 0 => {
-            if p.drop.is_some() {
-                p.ops.push(Op::CloseDrop);
-            }
-            None
-        }
-        WM_MOUSEACTIVATE => {
-            if crate::ui::noactivate() {
-                return Some(LRESULT(MA_NOACTIVATE as isize));
-            }
-            if !p.spec.style.is_tool() {
-                return None;
-            }
-            // A tool window takes activation only for typing into it.
-            let mut pt = POINT::default();
-            // SAFETY: `pt` is a local.
-            unsafe {
-                let _ = GetCursorPos(&mut pt);
-                let _ = ScreenToClient(hwnd, &mut pt);
-            }
-            let typing = p
-                .hit_control(pt.x, pt.y)
-                .is_some_and(|i| p.form.controls[i].takes_text() && !contains(&p.form.combo_button(i), pt.x, pt.y));
-            Some(LRESULT((if typing { MA_ACTIVATE } else { MA_NOACTIVATE }) as isize))
-        }
-        WM_SETFOCUS => {
-            p.has_focus = true;
-            p.caret_on = true;
-            p.ops.push(Op::Caret(true));
-            done(p)
-        }
-        WM_KILLFOCUS => {
-            p.has_focus = false;
-            p.key_press = None;
-            p.ops.push(Op::Caret(false));
-            if p.drop.is_some() {
-                p.ops.push(Op::CloseDrop);
-            }
-            done(p)
-        }
-        WM_TIMER if wp.0 == CARET_TIMER => {
-            p.caret_on = !p.caret_on;
-            done(p)
-        }
-        WM_SIZE => {
-            p.size = (point_from(lp).0, point_from(lp).1);
-            p.layout();
-            p.logic.resized(&mut p.form);
-            done(p)
-        }
-        WM_GETMINMAXINFO => {
-            let s = p.s();
-            let (w, h) = Panel::window_size(p.spec.style, p.spec.min_size, s);
-            // SAFETY: for WM_GETMINMAXINFO, lParam points at a MINMAXINFO
-            // the handler may change.
-            unsafe {
-                let mm = &mut *(lp.0 as *mut MINMAXINFO);
-                mm.ptMinTrackSize = POINT { x: w, y: h };
-            }
-            Some(LRESULT(0))
-        }
-        WM_DPICHANGED => {
-            let s = scale_for(u32::from((wp.0 & 0xFFFF) as u16));
-            // SAFETY: for WM_DPICHANGED, lParam points at the suggested
-            // window rectangle for the duration of the message.
-            let suggested = unsafe { *(lp.0 as *const RECT) };
-            p.form.s = s;
-            p.form.fonts = draw::fonts(96 * s as u32);
-            p.form.resize = Some(p.spec.size);
-            let (w, h) = Panel::window_size(p.spec.style, p.spec.size, s);
-            p.size = (w, h);
-            p.layout();
-            p.form.resize = None;
-            p.ops.push(Op::Later(Box::new(move || {
-                // SAFETY: our own window; the panel's state is free again.
-                let _ = unsafe {
-                    SetWindowPos(hwnd, None, suggested.left, suggested.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE)
-                };
-            })));
-            done(p)
-        }
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            // SAFETY: `ps` is a local; EndPaint is called below.
-            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-            let (w, h) = p.size;
-            SURFACE.with(|surface| {
-                let mut surface = surface.borrow_mut();
-                if w > 0 && h > 0 && surface.reserve(w, h) {
-                    let t = crate::ui::theme_colors();
-                    if let Some(mut painter) = surface.painter(p.s(), t) {
-                        p.paint(&mut painter);
-                        surface.blit(hdc, 0, 0, rc(0, 0, w, h));
-                    }
-                }
-            });
-            // SAFETY: pairs BeginPaint.
-            let _ = unsafe { EndPaint(hwnd, &ps) };
-            Some(LRESULT(0))
-        }
-        WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
-            let mut pt = POINT::default();
-            // SAFETY: `pt` is a local.
-            unsafe {
-                let _ = GetCursorPos(&mut pt);
-                let _ = ScreenToClient(hwnd, &mut pt);
-            }
-            let text = p
-                .hit_control(pt.x, pt.y)
-                .is_some_and(|i| p.form.controls[i].takes_text() && contains(&p.form.text_area(i), pt.x, pt.y));
-            if text {
-                // SAFETY: a system cursor.
-                unsafe { SetCursor(LoadCursorW(None, IDC_IBEAM).ok()) };
-                return Some(LRESULT(1));
-            }
-            None
-        }
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-            let (x, y) = point_from(lp);
-            p.mouse_down(x, y, msg == WM_LBUTTONDBLCLK);
-            done(p)
-        }
-        WM_MOUSEMOVE => {
-            if p.press.is_some() {
-                let (x, y) = point_from(lp);
-                p.mouse_move(x, y);
-                return done(p);
-            }
-            Some(LRESULT(0))
-        }
-        WM_LBUTTONUP => {
-            let (x, y) = point_from(lp);
-            p.mouse_up(x, y);
-            done(p)
-        }
-        WM_CAPTURECHANGED => {
-            if p.press.take().is_some() {
-                return done(p);
-            }
-            Some(LRESULT(0))
-        }
-        WM_MOUSEWHEEL => {
-            let mut pt = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
-            // SAFETY: `pt` is a local.
-            let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
-            let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as i32;
-            if p.drop.is_some() {
-                p.drop_wheel(delta);
-            } else {
-                p.wheel(pt.x, pt.y, delta);
-            }
-            done(p)
-        }
-        WM_KEYDOWN | WM_SYSKEYDOWN => {
-            let alt = msg == WM_SYSKEYDOWN;
-            if p.key(VIRTUAL_KEY(wp.0 as u16), alt) {
-                return done(p);
-            }
-            None
-        }
-        WM_KEYUP => {
-            p.key_up(VIRTUAL_KEY(wp.0 as u16));
-            done(p)
-        }
-        WM_CHAR => {
-            p.char(wp.0 as u16);
-            done(p)
-        }
-        // An input method composes at the edit box's caret; the default
-        // handler then opens its window.
-        WM_IME_STARTCOMPOSITION => {
-            if let Some(i) = p.form.focus
-                && let Some((caret, area)) = p.form.field_caret(i)
-            {
-                let spot = crate::ime::Spot::new(caret, area, p.size, false);
-                let mut font = LOGFONTW::default();
-                // SAFETY: a font of ours, and a local of the size given.
-                unsafe {
-                    GetObjectW(p.form.fonts.normal.into(), size_of::<LOGFONTW>() as i32, Some((&raw mut font).cast()))
-                };
-                // Later, since it sends messages.
-                p.ops.push(Op::Later(Box::new(move || crate::ime::place(hwnd, &spot, &font))));
-            }
-            None
-        }
-        WM_SYSCHAR => {
-            if let Some(ch) = char::from_u32(wp.0 as u32)
-                && p.drop.is_none()
-            {
-                p.mnemonic(ch);
-            }
-            done(p)
-        }
-        WM_CLOSE => {
-            p.cancel();
-            done(p)
-        }
-        _ => None,
-    }
-}
-
-extern "system" fn drop_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    // SAFETY: the default handler, with the message as received.
-    let default = || unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
-    // SAFETY: plain query on our own window.
-    let owner = unsafe {
-        windows::Win32::UI::WindowsAndMessaging::GetWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::GW_OWNER)
-    }
-    .unwrap_or_default();
-    let Some(cell) = lookup(owner) else { return default() };
-    let r = match cell.try_borrow_mut() {
-        Ok(mut p) if p.drop.as_ref().is_some_and(|d| d.hwnd == hwnd) => match msg {
-            WM_ERASEBKGND => Some(LRESULT(1)),
-            WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
-            WM_PAINT => {
-                let mut ps = PAINTSTRUCT::default();
-                let mut cr = RECT::default();
-                // SAFETY: locals; EndPaint is called below.
-                let hdc = unsafe {
-                    let _ = GetClientRect(hwnd, &mut cr);
-                    BeginPaint(hwnd, &mut ps)
-                };
-                SURFACE.with(|surface| {
-                    let mut surface = surface.borrow_mut();
-                    if surface.reserve(cr.right, cr.bottom)
-                        && let Some(mut painter) = surface.painter(p.s(), crate::ui::theme_colors())
-                    {
-                        p.paint_drop(&mut painter, cr.right, cr.bottom);
-                        surface.blit(hdc, 0, 0, cr);
-                    }
-                });
-                // SAFETY: pairs BeginPaint.
-                let _ = unsafe { EndPaint(hwnd, &ps) };
-                Some(LRESULT(0))
-            }
-            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
-                let (x, y) = point_from(lp);
-                p.drop_mouse(msg, x, y);
-                invalidate(owner);
-                Some(LRESULT(0))
-            }
-            WM_MOUSEWHEEL => {
-                p.drop_wheel(((wp.0 >> 16) & 0xFFFF) as i16 as i32);
-                Some(LRESULT(0))
-            }
-            WM_CAPTURECHANGED => {
-                // The capture went elsewhere (another app, a click that
-                // activated something): the list closes.
-                p.ops.push(Op::CloseDrop);
-                Some(LRESULT(0))
-            }
-            _ => None,
-        },
-        _ => None,
-    };
-    run_ops(owner, &cell);
-    r.unwrap_or_else(default)
 }
 
 #[cfg(test)]
@@ -2876,5 +1964,51 @@ mod tests {
         assert_eq!(jump(&items, Some(1), 'c'), Some(2));
         assert_eq!(jump(&items, Some(2), 'c'), Some(1), "wraps");
         assert_eq!(jump(&items, Some(0), 'z'), None);
+    }
+
+    /// Typing, cutting, copying and pasting in an edit box go through the
+    /// panel's own clipboard, and each change of the text is reported.
+    #[test]
+    fn edit_box_cuts_and_pastes() {
+        #[derive(Default)]
+        struct Seen(Vec<(u32, Event)>);
+        impl Logic for Seen {
+            fn event(&mut self, _: &mut Form, id: u32, e: Event) -> Action {
+                self.0.push((id, e));
+                Action::None
+            }
+        }
+        let mut p = Panel {
+            spec: Spec::dialog("Test", 100, 40),
+            form: Form::new(vec![Control::edit(30, (0, 0, 60, 20), "", Filter::Any, 0)], 1),
+            logic: Box::new(Seen::default()),
+            active: true,
+            has_focus: true,
+            press: None,
+            key_press: None,
+            drop: None,
+            ops: Vec::new(),
+            done: false,
+            caret_on: true,
+            size: (106, 64),
+            clipboard: String::new(),
+        };
+        p.layout();
+        p.form.focus_on(30);
+        let ctrl = |p: &mut Panel, c: u8| assert!(p.key(VIRTUAL_KEY(u16::from(c)), false, true, false));
+        for ch in "ab\u{8}c".chars() {
+            p.char(ch);
+        }
+        assert_eq!(p.form.text(30), "abc", "a control character types nothing");
+        ctrl(&mut p, b'A');
+        ctrl(&mut p, b'X');
+        assert_eq!((p.form.text(30).as_str(), p.clipboard.as_str()), ("", "abc"));
+        ctrl(&mut p, b'V');
+        ctrl(&mut p, b'V');
+        ctrl(&mut p, b'C');
+        assert_eq!((p.form.text(30).as_str(), p.clipboard.as_str()), ("abcabc", "abc"), "nothing was selected");
+        // Three characters typed, one cut, two pastes; a copy changes nothing.
+        assert_eq!(downcast::<Seen>(&mut p.logic).unwrap().0, [(30, Event::Changed); 6]);
+        assert!(p.ops.is_empty(), "editing asks nothing of the window");
     }
 }
