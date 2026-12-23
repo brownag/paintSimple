@@ -186,8 +186,13 @@ const OWN_TYPES: &[(&str, &[&str])] = &[
 ];
 
 /// The formats `common` reads.
-const COMMON_TYPES: &[(&str, &[&str])] =
-    &[("JPEG", &["jpg", "jpeg", "jpe", "jfif"]), ("GIF", &["gif"]), ("TIFF", &["tif", "tiff"]), ("PNG", &["png"])];
+const COMMON_TYPES: &[(&str, &[&str])] = &[
+    ("JPEG", &["jpg", "jpeg", "jpe", "jfif"]),
+    ("GIF", &["gif"]),
+    ("TIFF", &["tif", "tiff"]),
+    ("PNG", &["png"]),
+    ("WebP", &["webp"]),
+];
 
 /// File > Open's types, one per readable format, as the dialog's line and
 /// its patterns: ("PNG (*.png)", "*.png"), several patterns joined by

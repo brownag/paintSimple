@@ -81,7 +81,6 @@ fn assert_same(format: SaveFormat, got: &Decoded, want: &Pixels) {
 }
 
 #[test]
-#[ignore = "PNG, JPEG, GIF and TIFF arrive in milestone 2"]
 fn lossless_formats_keep_every_pixel() {
     for (w, h) in SIZES {
         for img in [many(w, h), translucent(w, h), few_with_holes(w, h), few(w, h, 2)] {
@@ -98,7 +97,6 @@ fn lossless_formats_keep_every_pixel() {
 }
 
 #[test]
-#[ignore = "PNG, JPEG, GIF and TIFF arrive in milestone 2"]
 fn palette_formats_keep_few_colours_exactly() {
     for (w, h) in SIZES {
         for (format, colours) in
@@ -125,7 +123,6 @@ fn palette_formats_keep_few_colours_exactly() {
 }
 
 #[test]
-#[ignore = "PNG, JPEG, GIF and TIFF arrive in milestone 2"]
 fn palette_formats_reduce_many_colours_to_their_size() {
     for (w, h) in SIZES {
         let img = many(w, h);
@@ -330,7 +327,6 @@ fn animated_cursors_open_at_the_first_frame_shown() {
 /// A GIF's first frame is placed on its logical screen, which is
 /// transparent where the frame does not cover it.
 #[test]
-#[ignore = "PNG, JPEG, GIF and TIFF arrive in milestone 2"]
 fn gif_frames_sit_on_their_screen() {
     let mut gif = b"GIF89a\x04\x00\x02\x00\x80\x00\x00".to_vec();
     // The global palette: black, red.
@@ -570,6 +566,226 @@ fn png_colour_layouts_decode() {
     // IHDR's last byte of data: interlaced.
     assert_eq!(interlaced[28], 1);
     assert_eq!(open(interlaced), (0..64).map(|v| 0xFF00_0000 | (v * 0x01_0101)).collect::<Vec<_>>());
+}
+
+/// A little-endian TIFF of the strips given, its directory at the end.
+/// Each tag is (number, type, values), 3 a SHORT and 4 a LONG; the strips'
+/// offsets (unless the picture is in tiles) and their lengths, unless given,
+/// are added.
+fn tiff_of((width, height): (u32, u32), tags: &[(u16, u16, &[u32])], strips: &[&[u8]]) -> Vec<u8> {
+    let mut out = b"II*\0\0\0\0\0".to_vec();
+    let (mut offsets, mut counts) = (Vec::new(), Vec::new());
+    for strip in strips {
+        offsets.push(out.len() as u32);
+        counts.push(strip.len() as u32);
+        out.extend_from_slice(strip);
+    }
+    let mut all: Vec<(u16, u16, Vec<u32>)> = tags.iter().map(|&(t, k, v)| (t, k, v.to_vec())).collect();
+    all.extend([(256, 4, vec![width]), (257, 4, vec![height])]);
+    if !tags.iter().any(|t| t.0 == 324) {
+        all.push((273, 4, offsets));
+        if !tags.iter().any(|t| t.0 == 279) {
+            all.push((279, 4, counts));
+        }
+    }
+    all.sort_by_key(|t| t.0);
+    let mut directory = (all.len() as u16).to_le_bytes().to_vec();
+    for (tag, kind, values) in all {
+        let mut field: Vec<u8> =
+            values.iter().flat_map(|v| v.to_le_bytes().into_iter().take(if kind == 3 { 2 } else { 4 })).collect();
+        if field.len() > 4 {
+            let at = out.len() as u32;
+            out.append(&mut field);
+            field.extend(at.to_le_bytes());
+        }
+        field.resize(4, 0);
+        directory.extend(tag.to_le_bytes());
+        directory.extend(kind.to_le_bytes());
+        directory.extend((values.len() as u32).to_le_bytes());
+        directory.extend(field);
+    }
+    let at = out.len() as u32;
+    out[4..8].copy_from_slice(&at.to_le_bytes());
+    out.extend(directory);
+    out.extend([0; 4]);
+    out
+}
+
+#[test]
+fn tiff_layouts_decode() {
+    let open = |bytes: Vec<u8>| decode_bytes(&bytes).unwrap().image.pixels;
+    let rgb = |bits: &'static [u32]| [(258, 3, bits), (262, 3, &[2][..]), (277, 3, &[3][..])];
+    // 16 bits: the high byte of each sample.
+    let deep = tiff_of((1, 1), &rgb(&[16, 16, 16]), &[&[0xFF, 0x12, 0x00, 0x34, 0x80, 0x56]]);
+    assert_eq!(open(deep), [0xFF12_3456]);
+    // Planar: a strip for each sample.
+    let [a, b, c] = rgb(&[8, 8, 8]);
+    let planar = tiff_of((2, 1), &[a, b, c, (284, 3, &[2])], &[&[1, 2], &[3, 4], &[5, 6]]);
+    assert_eq!(open(planar), [0xFF01_0305, 0xFF02_0406]);
+    // Palettes of 8 and 4 bits: all the reds, then the greens, the blues.
+    for (bits, indices) in [(8u32, &[2u8, 1, 0][..]), (4, &[0x21, 0x00])] {
+        let mut map = vec![0; 3 << bits];
+        map[1] = 0xFFFF;
+        map[(1 << bits) + 2] = 0xABAB;
+        let palette = tiff_of((3, 1), &[(258, 3, &[bits]), (262, 3, &[3]), (320, 3, &map)], &[indices]);
+        assert_eq!(open(palette), [0xFF00_AB00, 0xFFFF_0000, 0xFF00_0000], "{bits} bits");
+    }
+    // One bit, white is zero; each row ends on a byte.
+    let bilevel = tiff_of((9, 2), &[(258, 3, &[1]), (262, 3, &[0])], &[&[0x80, 0x80, 0x00, 0x00]]);
+    let got = open(bilevel);
+    assert_eq!([got[0], got[1], got[8], got[9]], [0xFF00_0000, 0xFFFF_FFFF, 0xFF00_0000, 0xFFFF_FFFF]);
+    // Associated alpha is divided out again.
+    let [a, b, _] = rgb(&[8, 8, 8, 8]);
+    let tags = [a, b, (277, 3, &[4]), (338, 3, &[1])];
+    assert_eq!(open(tiff_of((1, 1), &tags, &[&[64, 32, 0, 128]])), [0x8080_4000]);
+    let grey_alpha = [(258, 3, &[8, 8][..]), (262, 3, &[1]), (277, 3, &[2]), (338, 3, &[2])];
+    assert_eq!(open(tiff_of((1, 1), &grey_alpha, &[&[7, 128]])), [0x8007_0707]);
+    let cmyk = [(258, 3, &[8, 8, 8, 8][..]), (262, 3, &[5]), (277, 3, &[4])];
+    assert_eq!(open(tiff_of((2, 1), &cmyk, &[&[255, 0, 0, 0, 0, 0, 0, 255]])), [0xFF00_FFFF, 0xFF00_0000]);
+}
+
+#[test]
+fn tiff_layouts_that_are_not_decoded_say_so() {
+    let message = |tags: &[(u16, u16, &[u32])]| decode_bytes(&tiff_of((1, 1), tags, &[&[0; 8]])).unwrap_err();
+    let unsupported = "paintSimple cannot open this kind of TIFF picture.";
+    let grey = |bits: &'static [u32]| [(258, 3, bits), (262, 3, &[1][..])];
+    let [a, b] = grey(&[32]);
+    assert_eq!(message(&[a, b, (339, 3, &[3])]), unsupported, "floating point");
+    assert_eq!(message(&grey(&[12])), unsupported, "12 bits");
+    let [a, b] = grey(&[8]);
+    assert_eq!(message(&[a, b, (259, 3, &[34925])]), unsupported, "LZMA");
+    assert_eq!(message(&[a, b, (266, 3, &[2])]), unsupported, "fill order");
+    assert_eq!(message(&[(258, 3, &[8, 8, 8]), (262, 3, &[8]), (277, 3, &[3])]), unsupported, "CIE L*a*b*");
+    assert_eq!(message(&[(258, 3, &[8; 6]), (262, 3, &[1]), (277, 3, &[6])]), unsupported, "6 samples");
+    // A plane of one 16 x 16 tile for each sample, the first at byte 8.
+    let tiles = [
+        (258, 3, &[8, 8, 8][..]),
+        (262, 3, &[2]),
+        (277, 3, &[3]),
+        (284, 3, &[2]),
+        (322, 3, &[16]),
+        (323, 3, &[16]),
+        (324, 4, &[8, 264, 520]),
+        (325, 4, &[256, 256, 256]),
+    ];
+    let planar_tiles = tiff_of((2, 2), &tiles, &[&[0; 768]]);
+    assert_eq!(decode_bytes(&planar_tiles).unwrap_err(), unsupported, "planar tiles");
+}
+
+/// A lossless WebP of `img`, with an EXIF block when given.
+fn webp_of(img: &Pixels, exif: Option<Vec<u8>>) -> Vec<u8> {
+    let data: Vec<u8> =
+        img.pixels.iter().flat_map(|&c| [(c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8]).collect();
+    let mut out = Vec::new();
+    let mut encoder = image_webp::WebPEncoder::new(&mut out);
+    if let Some(block) = exif {
+        encoder.set_exif_metadata(block);
+    }
+    encoder.encode(&data, img.width, img.height, image_webp::ColorType::Rgba8).unwrap();
+    out
+}
+
+#[test]
+fn exif_orientation_is_applied_to_tiff_and_webp() {
+    let img = many(3, 2);
+    let samples: Vec<u8> = img.pixels.iter().flat_map(|&c| [(c >> 16) as u8, (c >> 8) as u8, c as u8]).collect();
+    for n in 1..=8 {
+        let want = util::orient(img.clone(), n).unwrap();
+        let tags = [(258, 3, &[8, 8, 8][..]), (262, 3, &[2]), (274, 3, &[n]), (277, 3, &[3])];
+        assert_eq!(decode_bytes(&tiff_of((3, 2), &tags, &[&samples])).unwrap().image, want, "TIFF {n}");
+        let webp = webp_of(&img, Some(exif_block(n as u16, false, false)));
+        assert_eq!(decode_bytes(&webp).unwrap().image, want, "WebP {n}");
+    }
+}
+
+/// 16 x 16 pixels of 0xC86432, lossy, made by ffmpeg's libwebp.
+const LOSSY_WEBP: &[u8] = b"RIFF\x3e\0\0\0WEBPVP8 \x32\0\0\0\
+    \xf0\x01\x00\x9d\x01\x2a\x10\x00\x10\x00\x00\xc0\x12\x25\xa0\x02\x74\xba\x01\xf8\x00\x04\x4c\x00\x00\
+    \xfe\xda\x26\xff\xee\x9e\xbd\xa7\xaf\x69\xeb\xf9\x83\xff\xf1\x95\x3e\x40\x7f\xc6\x54\xff\x8b\x98\x00";
+
+/// The same at half alpha: an extended file with an ALPH chunk.
+const LOSSY_ALPHA_WEBP: &[u8] = b"RIFF\x62\0\0\0WEBPVP8X\x0a\0\0\0\x10\0\0\0\x0f\0\0\x0f\0\0\
+    ALPH\x0a\0\0\0\x01\x07\xd0\xbf\x88\x08\x44\x44\xff\x03VP8 \x32\0\0\0\
+    \xd0\x01\x00\x9d\x01\x2a\x10\x00\x10\x00\x00\xc0\x12\x25\xa0\x02\x74\xba\x01\xf8\x00\x03\xb0\x00\xfe\
+    \xda\x26\xff\xee\xf3\x7e\xd3\xd7\xb4\xf5\xfd\x4c\xff\xf8\xca\x9f\x20\x3f\xe3\x2a\x7f\xc5\xcc\x00\x00";
+
+/// A RIFF file of the chunks given.
+fn riff(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    let mut body = b"WEBP".to_vec();
+    for (name, data) in chunks {
+        body.extend_from_slice(*name);
+        body.extend((data.len() as u32).to_le_bytes());
+        body.extend_from_slice(data);
+        body.resize(body.len() + data.len() % 2, 0);
+    }
+    [b"RIFF".as_slice(), &(body.len() as u32).to_le_bytes(), &body].concat()
+}
+
+#[test]
+fn webp_layouts_decode() {
+    let img = translucent(16, 16);
+    assert_same(SaveFormat::Png, &decode_bytes(&webp_of(&img, None)).unwrap(), &cleared(&img));
+    for (bytes, alpha) in [(LOSSY_WEBP, 255), (LOSSY_ALPHA_WEBP, 128)] {
+        let got = decode_bytes(bytes).unwrap().image;
+        assert_eq!((got.width, got.height), (16, 16));
+        let (worst, _) = difference(&got, &image(16, 16, |_, _| alpha << 24 | 0xC8_6432));
+        assert!(worst <= 6, "alpha {alpha}: {:#010x}", got.pixels[0]);
+    }
+    // An animation: a 2 x 2 first frame at (2, 0) of a 4 x 2 canvas, then
+    // another, which is not shown.
+    let frame = |img: &Pixels, x: u8| {
+        let mut data = vec![x, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 100, 0, 0, 2];
+        data.extend_from_slice(&webp_of(img, None)[12..]);
+        data
+    };
+    let (first, second) = (frame(&few(2, 2, 3), 1), frame(&few(2, 2, 1), 0));
+    let animation = riff(&[
+        (b"VP8X", &[0x12, 0, 0, 0, 3, 0, 0, 1, 0, 0]),
+        (b"ANIM", &[0; 6]),
+        (b"ANMF", &first),
+        (b"ANMF", &second),
+    ]);
+    let got = decode_bytes(&animation).unwrap().image;
+    let want = image(4, 2, |x, y| if x < 2 { 0 } else { few(2, 2, 3).pixels[(y * 2 + x - 2) as usize] });
+    assert_eq!(got, want);
+}
+
+#[test]
+fn gif_tiff_and_webp_cut_short_are_refused() {
+    let img = many(64, 48);
+    let gif = encode_bytes(SaveFormat::Gif, &img).unwrap();
+    let tiff = encode_bytes(SaveFormat::Tiff, &img).unwrap();
+    let webp = webp_of(&img, None);
+    for file in [&gif[..], &tiff, &webp, LOSSY_WEBP, LOSSY_ALPHA_WEBP] {
+        for cut in [4, 20, file.len() / 4, file.len() / 2, file.len() * 3 / 4, file.len() - 6] {
+            assert_eq!(decode_bytes(&file[..cut]).unwrap_err(), NOT_A_PICTURE, "cut at {cut} of {}", file.len());
+        }
+    }
+    // A strip said to end past the file, its directory intact.
+    let tags = [(258, 3, &[8][..]), (262, 3, &[1]), (279, 4, &[1000])];
+    assert_eq!(decode_bytes(&tiff_of((2, 1), &tags, &[&[1, 2]])).unwrap_err(), NOT_A_PICTURE);
+}
+
+#[test]
+fn gif_tiff_and_webp_over_the_cap_are_refused() {
+    let too_large = "This picture is too large to open.";
+    // A 65535 x 65535 screen, then a frame of one pixel.
+    let gif = b"GIF89a\xff\xff\xff\xff\x80\0\0\0\0\0\xff\xff\xff\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x3b";
+    assert_eq!(decode_bytes(gif).unwrap_err(), too_large);
+    let tiff = tiff_of((100_000, 100_000), &[(258, 3, &[8]), (262, 3, &[1])], &[&[0]]);
+    assert_eq!(decode_bytes(&tiff).unwrap_err(), too_large);
+    // A canvas of 100000 x 100000.
+    let data = webp_of(&few(1, 1, 1), None);
+    let size = [0x9F, 0x86, 0x01];
+    let header = [[0; 4].as_slice(), &size, &size].concat();
+    assert_eq!(decode_bytes(&riff(&[(b"VP8X", &header), (b"VP8L", &data[20..])])).unwrap_err(), too_large);
+}
+
+#[test]
+fn open_types_list_webp_by_name() {
+    let names: Vec<&str> = build_open_types().iter().map(|&(n, _)| n).collect();
+    let rest: Vec<String> = names[6..].iter().map(|n| n.to_ascii_lowercase()).collect();
+    assert!(rest.is_sorted() && rest.iter().any(|n| n == "webp"), "{names:?}");
 }
 
 /// Cross-checks the readers against ImageMagick: for every file in the
