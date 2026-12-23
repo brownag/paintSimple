@@ -32,28 +32,7 @@ use crate::draw::{self, Align, SLIDER_THUMB_SIZE};
 use crate::panel::{self, Action, Art, Control, Event, Form, IDCANCEL, IDOK, Item, Logic, Spec};
 use crate::widgets::{Filter, format_number};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Buttons {
-    Ok,
-    YesNo,
-    YesNoCancel,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Icon {
-    Info,
-    Warning,
-    Error,
-    Question,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Answer {
-    Ok,
-    Cancel,
-    Yes,
-    No,
-}
+pub use crate::files::{Answer, Buttons, Icon};
 
 const IDYES: u32 = 6;
 const IDNO: u32 = 7;
