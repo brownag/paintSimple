@@ -388,11 +388,6 @@ fn open_types_list_everything_once() {
     assert!(open.iter().all(|(line, spec)| line.ends_with(&format!(" ({spec})")) && !spec.contains("*.*")));
 }
 
-/// Cross-checks the readers against ImageMagick: for every file in the
-/// folder `CODEC_CROSSCHECK_DIR` that has a `<file>.ref.pam` beside it
-/// (ImageMagick's decoding, made with `magick "<file>[0]" -colorspace
-/// sRGB -alpha on -depth 8 "PAM:<file>.ref.pam"`), decodes the file and
-/// prints the largest difference from the reference. `cargo test -p
 /// A JPEG of `width` x `height` samples in `colour`'s layout.
 fn jpeg_of(data: &[u8], width: u16, height: u16, colour: jpeg_encoder::ColorType, progressive: bool) -> Vec<u8> {
     let mut out = Vec::new();
@@ -577,6 +572,11 @@ fn png_colour_layouts_decode() {
     assert_eq!(open(interlaced), (0..64).map(|v| 0xFF00_0000 | (v * 0x01_0101)).collect::<Vec<_>>());
 }
 
+/// Cross-checks the readers against ImageMagick: for every file in the
+/// folder `CODEC_CROSSCHECK_DIR` that has a `<file>.ref.pam` beside it
+/// (ImageMagick's decoding, made with `magick "<file>[0]" -colorspace
+/// sRGB -alpha on -depth 8 "PAM:<file>.ref.pam"`), decodes the file and
+/// prints the largest difference from the reference. `cargo test -p
 /// paintsimple crosscheck -- --ignored --nocapture`.
 #[test]
 #[ignore = "needs a folder of files made by ImageMagick"]
