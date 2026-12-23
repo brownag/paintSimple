@@ -53,6 +53,11 @@ pub fn spawn<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static, done:
     });
 }
 
+/// This thread's jobs whose completions have not run yet.
+pub fn waiting() -> usize {
+    WAITING.with(|w| w.borrow().len())
+}
+
 /// The window exists: `wake` is called from now on by each worker that
 /// finishes, and once here for any results already queued. It may be called
 /// once only; a later call is ignored.

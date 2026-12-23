@@ -1,7 +1,7 @@
 //! paintSimple: a native, Windows 98-style Paint.
 //!
 //! The program is moving from Win32 to SDL3, for Linux, Windows and macOS.
-//! It opens its window; drawing in it, menus and files are still to come.
+//! It opens its window, draws and keeps files; menus are still to come.
 #![windows_subsystem = "windows"]
 // Much of what compiles so far has no caller yet.
 // Remove this in milestone 4.
@@ -27,6 +27,7 @@ mod scrollbar;
 mod settings;
 mod shared;
 mod sys;
+mod testing;
 mod text;
 mod timing;
 mod ui;
@@ -39,7 +40,9 @@ use paint_core::{Document, Editor};
 fn main() {
     timing::mark("main");
     let args = args::parse();
-    let settings = paths::settings_dir(args.data_dir.as_deref()).map(|d| settings::load(&d)).unwrap_or_default();
+    // Also starts decoding a file named on the command line, which then
+    // runs while the window is created.
+    let settings = files::start(&args);
     let (w, h) = args.size;
     let blank = ui::blank_color(settings.theme, settings.theme_blank);
     let mut editor = Editor::new(Document::new(w, h, blank), Box::new(text::FontText::new()));

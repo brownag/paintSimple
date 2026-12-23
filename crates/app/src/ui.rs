@@ -46,18 +46,15 @@ use crate::settings::Settings;
 use crate::shared::ThemeId;
 use crate::sys::{
     HTCLIENT, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HTSYSMENU, RECT, VIRTUAL_KEY, VK_ADD, VK_BACK, VK_DELETE, VK_DOWN,
-    VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_SPACE,
+    VK_END, VK_ESCAPE, VK_F4, VK_HOME, VK_INSERT, VK_LEFT, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_SPACE,
     VK_SUBTRACT, VK_UP,
 };
 use crate::uitext::{self, Fonts};
 use crate::window::{self, Event, Held, MouseButton, SystemPointer};
-use crate::{jobs, timing};
+use crate::{files, jobs, testing, timing};
 
 /// The smallest the window can be made, in pixels.
 const MIN_SIZE: (i32, i32) = (300, 200);
-
-/// The title until there are files.
-const UNTITLED: &str = "untitled - paintSimple";
 
 /// The most rectangles kept apart before they become one.
 const MAX_DAMAGE: usize = 8;
@@ -107,6 +104,8 @@ enum Shape {
     Tool(Cursor),
     /// Panning, or Space held ready to pan.
     Pan,
+    /// A file is being read or written.
+    Busy,
 }
 
 /// The three rectangles of the window, in window pixels.
@@ -322,7 +321,7 @@ impl App {
             theme_blank: settings.theme_blank,
             low_latency: settings.low_latency,
             parts: settings.parts,
-            title: UNTITLED.to_string(),
+            title: files::title(),
             scale: 1,
             fonts: uitext::fonts(96),
             menus: Menus::default(),
@@ -554,7 +553,9 @@ impl App {
 
     fn chrome_state(&self) -> chrome::State {
         let ed = &self.editor;
-        let message = if let Some(i) = self.hover_button {
+        let message = if let Some(m) = files::busy_message() {
+            m
+        } else if let Some(i) = self.hover_button {
             match i {
                 chrome::TOOLS => chrome::FIT_DESCRIPTION,
                 chrome::NORMAL_SIZE => chrome::NORMAL_SIZE_DESCRIPTION,
@@ -689,7 +690,9 @@ impl App {
         self.damage_all();
     }
 
-    fn run_timers(&mut self, now: Instant) {
+    /// Returns whether the files' second has come: `files::on_timer` can show
+    /// a message box, so the caller runs it once the app state is released.
+    fn run_timers(&mut self, now: Instant) -> bool {
         let due = |t: &mut Option<Instant>| t.take_if(|t| *t <= now).is_some();
         if due(&mut self.timers.scroll)
             && let Some((axis, pos)) = self.scroll.repeat(&self.view, self.scale)
@@ -699,12 +702,15 @@ impl App {
         if self.scroll.pressing() && self.timers.scroll.is_none() {
             self.timers.scroll = Some(now + Duration::from_millis(scrollbar::REPEAT_MS.into()));
         }
-        // Crash recovery's second comes with the files.
-        due(&mut self.timers.files);
+        let second = due(&mut self.timers.files);
+        if second {
+            self.timers.files = Some(now + files::TIMER);
+        }
         if due(&mut self.timers.tick) {
             let r = self.editor.tick(window::now());
             self.apply(&r);
         }
+        second
     }
 
     // ---- The mouse and the keyboard.
@@ -802,7 +808,8 @@ impl App {
         if contains(&self.rects.view, at.0, at.1) {
             if button == MouseButton::Middle || (button == MouseButton::Left && self.space) {
                 self.hold = Some(Hold::Pan(button, at));
-            } else {
+            } else if !files::busy() {
+                // No stroke starts while a file is read or written.
                 self.canvas_button(button, true, at, mods, time);
             }
         } else if contains(&self.rects.area, at.0, at.1) {
@@ -1043,6 +1050,10 @@ impl App {
     /// A key for the editor, Space for panning, or one of jspaint's
     /// shortcuts (research/jspaint-map.md section 2.3).
     fn key(&mut self, vk: VIRTUAL_KEY, down: bool, mods: Mods) -> Option<Command> {
+        // SDL leaves Alt+F4 to the program.
+        if down && vk == VK_F4 && mods.alt {
+            return Some(Command::Exit);
+        }
         // A text box takes Space as a character.
         if vk == VK_SPACE && !(down && self.editor.has_text_box()) {
             self.space = down;
@@ -1054,7 +1065,7 @@ impl App {
         // The floating selection and the text box take their keys first;
         // Shift+Del and Shift+Ins are Cut and Paste.
         let shortcut_first = mods.ctrl || mods.alt || (mods.shift && (vk == VK_DELETE || vk == VK_INSERT));
-        if !shortcut_first {
+        if !shortcut_first && !files::busy() {
             let text = self.editor.has_text_box();
             let key = match vk {
                 VK_ESCAPE => Some(Key::Escape),
@@ -1094,7 +1105,7 @@ impl App {
     /// keys instead ([`key`](Self::key)).
     fn typed(&mut self, s: &str) {
         let s: String = s.chars().filter(|c| !c.is_control()).collect();
-        if !s.is_empty() {
+        if !s.is_empty() && !files::busy() {
             let r = self.editor.text_input(&s);
             self.apply(&r);
         }
@@ -1102,7 +1113,9 @@ impl App {
 
     /// The shape the pointer should have, and the scale it is drawn at.
     fn wanted_pointer(&self) -> (Shape, i32) {
-        let shape = if matches!(self.hold, Some(Hold::Pan(..))) || (self.space && self.over_view) {
+        let shape = if files::busy() {
+            Shape::Busy
+        } else if matches!(self.hold, Some(Hold::Pan(..))) || (self.space && self.over_view) {
             Shape::Pan
         } else if self.over_view {
             Shape::Tool(self.editor.cursor())
@@ -1124,6 +1137,39 @@ impl App {
     }
 }
 
+impl App {
+    /// The answer to a test's `layout`.
+    fn layout_line(&self) -> String {
+        let all = Rect::new(0, 0, self.view.image_w, self.view.image_h);
+        let s = self.view.image_rect_on_screen(all);
+        testing::layout_line(&testing::Places {
+            window: self.size,
+            geometry: &self.geometry,
+            layout: &self.layout,
+            chooser: self.chooser(),
+            area: self.rects.area,
+            view: self.rects.view,
+            canvas: offset(rc(s.x, s.y, s.right(), s.bottom()), self.rects.view.left, self.rects.view.top),
+            bars: self.scroll.bars(&self.view, self.scale),
+        })
+    }
+
+    /// The answer to a test's `state`.
+    fn state_line(&self) -> String {
+        let tool = self.editor.tool();
+        testing::state_line(&testing::State {
+            busy: files::busy(),
+            jobs: jobs::waiting(),
+            zoom: self.view.zoom_pct,
+            scroll: (self.view.scroll_x, self.view.scroll_y),
+            image: (self.view.image_w, self.view.image_h),
+            tool: ToolId::ALL.iter().position(|&t| t == tool).unwrap_or(0),
+            textbox: self.editor.has_text_box(),
+            title: &self.title,
+        })
+    }
+}
+
 /// Adds `add` to what is left over in `rest` and takes the whole steps out.
 /// What was left of the other direction is dropped.
 fn whole(rest: &mut f32, add: f32) -> i32 {
@@ -1140,6 +1186,7 @@ fn whole(rest: &mut f32, add: f32) -> i32 {
 fn set_pointer(shape: Shape, scale: i32) {
     let system = match shape {
         Shape::Pan => SystemPointer::Move,
+        Shape::Busy => SystemPointer::WaitArrow,
         Shape::Tool(c) => {
             if let Some(d) = cursor::drawn(c, scale) {
                 let key = (c as u64) << 32 | scale as u64;
@@ -1215,13 +1262,14 @@ fn flush() {
 }
 
 fn event(e: Event) {
+    testing::count(&e);
     match e {
         Event::Resized | Event::ScaleChanged => relayout(),
         Event::Exposed => {
             with_app(|a| a.exposed = true);
         }
         Event::Wake => jobs::run_finished(),
-        Event::Close => quit(),
+        Event::Close => close(),
         Event::Focus(active) => {
             with_app(|a| a.focus(active));
             input(&e);
@@ -1231,9 +1279,18 @@ fn event(e: Event) {
             Action::Taken => {}
             Action::Minimize => window::minimize(),
             Action::Maximize => window::toggle_maximize(),
-            Action::Close => quit(),
+            Action::Close => close(),
         },
     }
+}
+
+/// Every way to close but the program's own [`quit`]: the request, the
+/// caption button, the icon, Alt+F4, File > Exit and the end of a test's
+/// input. A held stroke is dropped, then `files::exit` asks and saves; it
+/// waits for a file operation and does nothing under a system window.
+fn close() {
+    with_app(App::lose_hold);
+    files::exit();
 }
 
 /// The mouse and the keyboard, past the frame.
@@ -1245,14 +1302,16 @@ fn input(e: &Event) {
 }
 
 /// What a file window's own loop does with what happens: all but the
-/// timers. A request to close is only remembered, for [`run`]'s loop.
+/// timers. `files::exit` ignores a request to close meanwhile.
 fn idle(e: Event) {
     event(e);
     flush();
 }
 
 fn run_timers(now: Instant) {
-    with_app(|a| a.run_timers(now));
+    if with_app(|a| a.run_timers(now)) == Some(true) {
+        files::on_timer();
+    }
     compress_history();
 }
 
@@ -1274,7 +1333,7 @@ pub(crate) fn run(args: Args, settings: Settings, editor: Editor) -> Result<(), 
     // `--pos`, else where the window was when the program last closed.
     let saved = if args.pos.is_none() { settings.window } else { None };
     window::open(&window::Options {
-        title: UNTITLED.to_string(),
+        title: files::title(),
         size: args.pos.map(|p| (p.2, p.3)).or(saved.map(|p| (p.w, p.h))),
         position: args.pos.map(|p| (p.0, p.1)).or(saved.map(|p| (p.x, p.y))),
         min_size: MIN_SIZE,
@@ -1291,18 +1350,32 @@ pub(crate) fn run(args: Args, settings: Settings, editor: Editor) -> Result<(), 
     if !settings.color_box_placed {
         app.parts.color_box_in_tool_box = color_box_in_tool_box_default(window::scale());
     }
+    let unattended = app.args.unattended;
     APP.with(|cell| *cell.borrow_mut() = Some(app));
+    files::set_closer(quit);
     window::show();
     timing::mark("shown");
     relayout();
+    files::window_started();
+    with_app(|a| a.timers.files = Some(Instant::now() + files::TIMER));
+    if unattended {
+        testing::start();
+    }
     let mut first = true;
     loop {
         flush();
         if std::mem::take(&mut first) {
             timing::mark("frame");
+            // No input has been taken, so nothing is unsaved and no
+            // question is asked; a file named on the command line that is
+            // still being read is waited for, as with any close.
             if exit_after_first_frame {
-                quit();
+                close();
             }
+        }
+        // After the flush, so that what a reply counts has been presented.
+        while with_app(|a| a.quit) == Some(false) && answer_line() {
+            flush();
         }
         let Some((false, until)) = with_app(|a| (a.quit, a.timers.earliest())) else { break };
         for e in window::wait(until) {
@@ -1312,6 +1385,33 @@ pub(crate) fn run(args: Args, settings: Settings, editor: Editor) -> Result<(), 
     }
     APP.with(|cell| cell.borrow_mut().take());
     Ok(())
+}
+
+// ---- A test's lines (`testing`).
+
+/// Handles the oldest line waiting; false when there is none.
+fn answer_line() -> bool {
+    let Some(input) = testing::take() else { return false };
+    let testing::Input::Line(line) = input else {
+        close();
+        return true;
+    };
+    match testing::parse(&line) {
+        Ok(testing::Verb::Layout) => testing::reply(&with_app(|a| a.layout_line()).unwrap_or_default()),
+        Ok(testing::Verb::State) => testing::reply(&with_app(|a| a.state_line()).unwrap_or_default()),
+        Ok(testing::Verb::Files(line)) => match files::test_command(line) {
+            Some(command) => {
+                // Before the command, which may end the program.
+                testing::reply("ok");
+                if let Some(c) = command {
+                    run_command(c);
+                }
+            }
+            None => testing::reply("error unknown"),
+        },
+        Err(why) => testing::reply(why),
+    }
+    true
 }
 
 // ---- The app's internal API, for the modules behind the menus.
@@ -1405,15 +1505,22 @@ pub(crate) fn document_replaced() {
 /// Shows the title in the caption and gives it to the system.
 pub(crate) fn update_title() {
     with_app(|a| {
+        a.title = files::title();
         window::set_title(&a.title);
         a.damage_caption();
     });
 }
 
 /// Repaints the status bar if what it shows changed, as when a file
-/// operation starts or ends.
+/// operation starts or ends. A stroke held when one starts is dropped: it
+/// must not go on into the picture being read or written.
 pub(crate) fn refresh_status() {
-    with_app(App::refresh_status);
+    with_app(|a| {
+        if files::busy() && matches!(a.hold, Some(Hold::Canvas(_))) {
+            a.lose_hold();
+        }
+        a.refresh_status();
+    });
 }
 
 /// Extras > Themes' choice.
@@ -1460,8 +1567,9 @@ fn blank_changed(old: u32) {
     let on = theme_blank();
     let new = blank_color(theme(), on);
     editor_do(|ed, _| ed.set_blank(on.then_some(new)));
-    // Every picture is from no file until there are files.
-    editor_do(|ed, _| ed.recolor_blank(old, new).1);
+    if files::has_no_file() {
+        editor_do(|ed, _| ed.recolor_blank(old, new).1);
+    }
 }
 
 /// Extras > Themes: repaints the chrome and the canvas in the new theme.
@@ -1476,6 +1584,9 @@ pub(crate) fn set_theme(id: ThemeId) {
 
 /// Runs a menu command, from the menu bar, a shortcut or a button.
 pub(crate) fn run_command(c: Command) {
+    if files::busy() && !files::allowed_while_busy(c) {
+        return;
+    }
     match c {
         Command::New | Command::Open | Command::Save | Command::SaveAs | Command::Recent(_) | Command::Exit => {
             file_command(c)
@@ -1555,9 +1666,27 @@ pub(crate) fn run_command(c: Command) {
     }
 }
 
-/// New, Open, Save, Save As, the recent files and Exit: empty until the
-/// files are converted.
-fn file_command(_command: Command) {}
+/// New, Open, Save, Save As, the recent files and Exit. Called without the
+/// app state, which `files` borrows back and its windows run under.
+fn file_command(command: Command) {
+    if command == Command::Exit {
+        return close();
+    }
+    // As the Win32 program's windows took the capture, and the stroke with it.
+    with_app(App::lose_hold);
+    match command {
+        Command::New => files::new_document(),
+        Command::Open => files::open(),
+        Command::Save => {
+            files::save();
+        }
+        Command::SaveAs => {
+            files::save_as();
+        }
+        Command::Recent(i) => files::open_recent(i),
+        _ => {}
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1958,5 +2087,175 @@ mod tests {
         assert_eq!(a.frame_event(&button(mid(a.geometry.icon), true, 1)), Action::Taken);
         assert_eq!(a.frame_event(&button(mid(a.geometry.icon), true, 2)), Action::Close);
         assert_eq!(a.frame_event(&button(away, true, 1)), Action::Pass);
+    }
+
+    /// A data folder of a test's own, which goes when dropped.
+    struct Folder(std::path::PathBuf);
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn folder(name: &str) -> Folder {
+        let dir = std::env::temp_dir().join(format!("paintSimple-ui-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Folder(dir)
+    }
+
+    /// Starts `files` in `dir`; with `file`, it is busy reading it until the
+    /// test runs the jobs.
+    fn start_files(dir: &Folder, file: Option<&str>) {
+        let mut args = app().args;
+        args.data_dir = Some(dir.0.clone());
+        args.file = file.map(|f| dir.0.join(f));
+        files::start(&args);
+    }
+
+    fn put(a: App) {
+        APP.with(|cell| *cell.borrow_mut() = Some(a));
+    }
+
+    #[test]
+    fn a_busy_program_takes_no_stroke_key_or_text_but_zooms_and_pans() {
+        let dir = folder("busy");
+        let mut a = shown(100);
+        let r = a.editor.select_tool(ToolId::Text);
+        a.apply(&r);
+        let (from, to) = (at(&a, 10, 10), at(&a, 70, 50));
+        button(&mut a, MouseButton::Left, from, true);
+        move_to(&mut a, to, Some(MouseButton::Left));
+        button(&mut a, MouseButton::Left, to, false);
+        assert!(a.editor.has_text_box());
+        start_files(&dir, Some("a.png"));
+        assert!(files::busy());
+        assert_eq!(a.wanted_pointer().0, Shape::Busy);
+        assert!(a.chrome_state().message.starts_with("Opening a.png"));
+        press_key(&mut a, VK_ESCAPE, true);
+        assert!(a.editor.has_text_box(), "Escape reached the editor");
+        a.typed("W");
+        let _ = a.editor.commit_pending();
+        assert!(ink(&a).is_empty(), "text was typed");
+        let r = a.editor.select_tool(ToolId::Pencil);
+        a.apply(&r);
+        button(&mut a, MouseButton::Left, from, true);
+        assert_eq!(a.hold, None);
+        button(&mut a, MouseButton::Left, from, false);
+        assert!(ink(&a).is_empty(), "a stroke began");
+        press_key(&mut a, VK_SPACE, true);
+        button(&mut a, MouseButton::Left, from, true);
+        assert!(matches!(a.hold, Some(Hold::Pan(..))));
+        button(&mut a, MouseButton::Left, from, false);
+        roll(&mut a, 1.0, from, true);
+        assert!(a.view.zoom_pct > 100);
+    }
+
+    #[test]
+    fn a_stroke_held_when_a_file_operation_starts_is_dropped() {
+        let dir = folder("held");
+        put(shown(100));
+        with_app(|a| {
+            let from = at(a, 10, 10);
+            button(a, MouseButton::Left, from, true);
+            assert!(!ink(a).is_empty());
+        });
+        start_files(&dir, Some("a.png"));
+        refresh_status();
+        with_app(|a| assert!(a.hold.is_none() && ink(a).is_empty()));
+    }
+
+    #[test]
+    fn alt_and_f4_ask_to_exit_and_closing_drops_a_held_stroke() {
+        let mut a = shown(100);
+        let alt = Mods { alt: true, ..Mods::default() };
+        assert_eq!(a.key(VK_F4, true, alt), Some(Command::Exit));
+        assert_eq!(a.key(VK_F4, true, Mods::default()), Some(Command::Repeat));
+        let from = at(&a, 10, 10);
+        button(&mut a, MouseButton::Left, from, true);
+        put(a);
+        close();
+        with_app(|a| assert!(a.hold.is_none() && ink(a).is_empty()));
+    }
+
+    #[test]
+    fn no_borrow_of_the_app_is_held_around_a_system_window() {
+        use crate::files::host;
+        let dir = folder("borrow");
+        // A recovery copy that an earlier run left.
+        let image = paint_core::editor::Pixels { width: 1, height: 1, pixels: vec![0] };
+        let meta = crate::recovery::Meta { path: None, transparent: false };
+        let left = crate::paths::recovery_dir(Some(&dir.0)).unwrap();
+        drop(crate::recovery::write(&left, "r1-1", &image, &meta, None));
+        start_files(&dir, None);
+        let boxes = std::rc::Rc::new(Cell::new(0));
+        let count = boxes.clone();
+        host::MESSAGE_BOX.set(Some(std::rc::Rc::new(move |_: &str, _: &[&str]| {
+            assert!(APP.with(|a| a.try_borrow_mut().is_ok()), "a system window under a borrow of the app");
+            count.set(count.get() + 1);
+            // Cancel.
+            2
+        })));
+        put(shown(100));
+        // Unsaved changes, in the editor `files` sees in tests.
+        host::editor_do(|ed, _| {
+            let image = paint_core::editor::Pixels { width: 8, height: 8, pixels: vec![0; 64] };
+            ed.show_saved(image, "Draw")
+        });
+        run_command(Command::Exit);
+        event(Event::Close);
+        run_command(Command::New);
+        assert_eq!(boxes.get(), 3);
+        files::window_started();
+        let end = Instant::now() + Duration::from_secs(10);
+        while boxes.get() == 3 {
+            assert!(Instant::now() < end, "no offer");
+            jobs::run_finished();
+            with_app(|a| a.timers.files = Some(Instant::now()));
+            run_timers(Instant::now());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn each_rectangle_of_the_layout_line_is_what_it_names() {
+        let mut a = shown(800);
+        let r = a.editor.select_tool(ToolId::Brush);
+        a.apply(&r);
+        let line = a.layout_line();
+        // The rectangles of `"name":` in the line, a list's or the one.
+        let rects = |name: &str| -> Vec<[i32; 4]> {
+            let from = line.split_once(&format!("\"{name}\":")).expect(name).1;
+            let end = if from.starts_with("[[") { from.find("]]").unwrap() } else { from.find(']').unwrap() };
+            let numbers: Vec<i32> =
+                from[..end].split(['[', ']', ',']).filter(|n| !n.is_empty()).map(|n| n.parse().unwrap()).collect();
+            numbers.chunks(4).map(|c| [c[0], c[1], c[2], c[3]]).collect()
+        };
+        let hit = |[x, y, w, h]: [i32; 4]| a.chrome_hit((x + w / 2, y + h / 2));
+        for (i, r) in rects("tools").into_iter().enumerate() {
+            assert_eq!(hit(r), Hit::Tool(i));
+        }
+        for (i, r) in rects("swatches").into_iter().enumerate() {
+            assert_eq!(hit(r), Hit::Swatch(i));
+        }
+        for (i, r) in rects("alpha").into_iter().enumerate() {
+            assert_eq!(hit(r), Hit::Alpha(i));
+        }
+        assert_eq!((rects("tools").len(), rects("swatches").len()), (16, chrome::SWATCHES));
+        let options = rects("options");
+        assert!(!options.is_empty());
+        for (i, r) in options.into_iter().enumerate() {
+            assert_eq!(hit(r), Hit::Option(i));
+        }
+        assert_eq!(hit(rects("fit")[0]), Hit::Fit);
+        assert_eq!(hit(rects("normal")[0]), Hit::NormalSize);
+        assert_eq!(hit(rects("colors")[0]), Hit::Colors);
+        // At 800%, the middle of the first pixel is 4 past the picture's
+        // corner.
+        let [x, y, w, h] = rects("canvas")[0];
+        assert_eq!((x + 4, y + 4), at(&a, 0, 0));
+        assert_eq!((w, h), (100 * 8, 80 * 8));
+        // Zoomed in, both scroll bars show.
+        assert!(line.contains("\"hscroll\":{\"less\":[") && line.contains("\"vscroll\":{\"less\":["));
     }
 }
