@@ -1396,8 +1396,11 @@ mod tests {
         let count = boxes.clone();
         // Yes to "Save changes?".
         host::MESSAGE_BOX.set(Some(Rc::new(move |_: &str, _: &[&str]| {
-            inside();
+            // Counted first, so a close that gets through fails here instead
+            // of putting up boxes without end.
             count.set(count.get() + 1);
+            assert_eq!(count.get(), 1, "a second box over the first");
+            inside();
             0
         })));
         let to = a.clone();
