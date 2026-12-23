@@ -1,6 +1,6 @@
 # Plan: a native classic Paint for Windows
 
-Status: Win32 milestones 1 to 8 done, cross-platform milestone 1 in progress; the latest release on GitHub is 0.1.2 ([CHANGELOG.md](CHANGELOG.md)). The evidence behind each decision is in [research/](research/): [foundations.md](research/foundations.md) (what to start from), [jspaint-map.md](research/jspaint-map.md) (jspaint's code and features, with `file:line` references), [languages.md](research/languages.md) (language and GUI stack, start-up measured on this PC) and [performance.md](research/performance.md) (input, drawing, presentation, measurement).
+Status: Win32 milestones 1 to 8 done, cross-platform milestone 1 done; the latest release on GitHub is 0.1.2 ([CHANGELOG.md](CHANGELOG.md)). The evidence behind each decision is in [research/](research/): [foundations.md](research/foundations.md) (what to start from), [jspaint-map.md](research/jspaint-map.md) (jspaint's code and features, with `file:line` references), [languages.md](research/languages.md) (language and GUI stack, start-up measured on this PC) and [performance.md](research/performance.md) (input, drawing, presentation, measurement).
 
 ## Goal
 
@@ -167,7 +167,7 @@ Each ends when its "done when" is shown by running it, not by reading code.
 
 Work happens on the `cross-platform` branch; `master` stays the working Win32 program until milestone 5. Detail: [portability.md](research/portability.md#milestones).
 
-1. **It compiles without the `windows` crate**, module by module. Done when `cargo test --workspace` on Linux runs the app's portable unit tests. **Status:** in progress.
+1. **It compiles without the `windows` crate**, module by module. Done when `cargo test --workspace` on Linux runs the app's portable unit tests. **Status:** done. Text is measured with placeholder widths and drawn nowhere, and 11 codec tests are ignored, until milestone 2 brings fonts and the PNG, JPEG, GIF and TIFF codecs; the Windows build is type-checked, not linked or run.
 2. **Services without a window.** Codecs, text, paths. Done when every save format round-trips, EXIF orientation is applied and text matches its reference pictures.
 3. **A window that paints.** Main window, chrome, canvas, tools, keys, wheel, scroll bars, pointers. Done when a Linux test driver draws with every tool and the saved picture matches one made through paint-core directly, and the same source builds, opens and draws on Windows.
 4. **Menus, dialogs, tool windows, fullscreen.** Done when the driver opens every menu and dialog in all three themes, on Wayland and X11, at scales 1 and 1.8.
