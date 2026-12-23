@@ -1,19 +1,12 @@
-//! The main window's frame, drawn by the program in the non-client area:
-//! a Windows 98 border, the caption with its gradient, icon, title and
-//! minimise, maximise-or-restore and close buttons.
+//! The main window's frame, drawn by the program: a Windows 98 border, the
+//! caption with its gradient, icon, title and minimise,
+//! maximise-or-restore and close buttons.
 //!
-//! The window keeps its standard style, so Windows still moves, sizes,
-//! snaps, maximises and minimises it; this module only answers where the
-//! frame is (`WM_NCCALCSIZE`, `WM_NCHITTEST`) and draws it (`WM_NCPAINT`).
-//! DWM's own frame is switched off (`DWMWA_NCRENDERING_POLICY`), so what
-//! is drawn here is what shows. The hit test answers `HTMAXBUTTON` over
-//! the maximise button, which is what makes Windows 11 offer its snap
-//! layouts there; the buttons' presses are tracked here, since the
-//! default handling would draw the system's own buttons over them.
-//!
-//! Default window handling paints a caption of its own on a few messages
-//! (setting the title or icon, activation, the theme's private caption
-//! messages): each is answered here without letting it draw.
+//! This module holds the frame's geometry, its hit test and its drawing.
+//! The window code that drives them arrives in cross-platform milestone 3;
+//! the Win32 version is `git show master:crates/app/src/frame.rs`. The hit
+//! test answers `HTMAXBUTTON` over the maximise button, which is what makes
+//! Windows 11 offer its snap layouts there.
 //!
 //! Geometry at 100%, measured from Windows 98 (jspaint's
 //! `images/mspaint-win98-reference.png`): a 4-pixel border (two bevel
@@ -22,64 +15,24 @@
 //! buttons 2 pixels from the caption's top and right with 2 between
 //! Maximise and Close.
 
-use std::cell::Cell;
-
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-    DwmSetWindowAttribute,
-};
-use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
-    GetMonitorInfoW, GetWindowDC, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, RDW_FRAME, RDW_INVALIDATE,
-    RedrawWindow, ReleaseDC,
-};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, DefWindowProcW, GWL_STYLE, GetWindowLongPtrW, GetWindowRect, HICON, HTBOTTOM, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTNOWHERE, HTRIGHT, HTSYSMENU,
-    HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL, ICONINFO, IsZoomed, PostMessageW, SC_CLOSE, SC_MAXIMIZE,
-    SC_MINIMIZE, SC_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
-    SetWindowLongPtrW, SetWindowPos, WM_CAPTURECHANGED, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCPAINT, WM_SETICON, WM_SETTEXT, WM_SIZE,
-    WM_SYSCOMMAND, WS_CAPTION, WS_VISIBLE,
-};
-use windows::core::BOOL;
-
-use crate::art::{self, Sprite};
-use crate::draw::{self, CAPTION_BUTTON, Caption, Glyph, Surface, contains, rc};
+use crate::art;
+use crate::draw::{self, CAPTION_BUTTON, Caption, Glyph, contains, rc};
 use crate::shared::Theme;
+use crate::sys::{
+    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTNOWHERE,
+    HTRIGHT, HTSYSMENU, HTTOP, HTTOPLEFT, HTTOPRIGHT, RECT,
+};
+use crate::uitext::HFONT;
 
 /// The border's thickness and the caption's height, at 100%.
 pub const BORDER: i32 = 4;
 pub const CAPTION: i32 = 18;
-
-/// Messages the theme engine sends to have the default handler draw the
-/// caption and frame; undocumented, stable since Windows Vista.
-const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
-const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Button {
     Minimize,
     Maximize,
     Close,
-}
-
-thread_local! {
-    /// Whether the app is the active one: the main window or one of its
-    /// tool windows is active. The main window's caption and border and
-    /// the tool windows' captions draw with it; a dialog keeps its own.
-    static ACTIVE: Cell<bool> = const { Cell::new(false) };
-    /// A caption button held down, and whether the pointer is over it.
-    static PRESS: Cell<Option<(Button, bool)>> = const { Cell::new(None) };
-    static MAIN: Cell<HWND> = Cell::new(HWND::default());
-    static SURFACE: std::cell::RefCell<Surface> = std::cell::RefCell::new(Surface::new());
-}
-
-fn scale_for(dpi: u32) -> i32 {
-    (((dpi + 48) / 96) as i32).max(1)
 }
 
 /// Where the parts of the frame are, in screen coordinates.
@@ -190,195 +143,22 @@ fn intersect(a: RECT, b: RECT) -> RECT {
     if r.left >= r.right || r.top >= r.bottom { a } else { r }
 }
 
-fn geometry_at(hwnd: HWND, window: RECT) -> Geometry {
-    // SAFETY: plain queries on our own window.
-    let (dpi, zoomed) = unsafe { (GetDpiForWindow(hwnd), IsZoomed(hwnd).as_bool()) };
-    let mut work = window;
-    if zoomed {
-        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        // SAFETY: `mi` is a local with its size set.
-        if unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi) }.as_bool() {
-            work = mi.rcWork;
-        }
-    }
-    Geometry::new(window, scale_for(dpi), zoomed, work, frameless(hwnd))
-}
-
-/// Whether the window has no frame at all: fullscreen (`screen.rs`)
-/// takes WS_CAPTION and WS_THICKFRAME away, and the client area then
-/// covers the window.
-fn frameless(hwnd: HWND) -> bool {
-    // SAFETY: plain query on our own window.
-    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
-    style & WS_CAPTION.0 != WS_CAPTION.0
-}
-
-pub fn geometry(hwnd: HWND) -> Geometry {
-    let mut r = RECT::default();
-    // SAFETY: `r` is a local.
-    let _ = unsafe { GetWindowRect(hwnd, &mut r) };
-    geometry_at(hwnd, r)
-}
-
-/// Whether the app's windows draw their captions active.
-pub fn app_active() -> bool {
-    ACTIVE.get()
-}
-
-/// The main window or a tool window gained (`on`) or lost activation;
-/// `other` is the window losing or gaining it in its place. The app
-/// stays active while activation moves among its own windows; when
-/// that changes, the main window's frame and the tool windows repaint.
-pub fn activation_changed(on: bool, other: HWND) {
-    let main = MAIN.get();
-    let app = on || (!other.is_invalid() && (other == main || crate::panel::is_tool_window(other)));
-    if ACTIVE.replace(app) != app {
-        if !main.is_invalid() {
-            paint(main);
-        }
-        crate::panel::app_activation_changed();
-    }
-}
-
-/// Repaints the frame, as after a theme change.
-pub fn repaint(main: HWND) {
-    // SAFETY: our own window; only queues the frame's repaint.
-    let _ = unsafe { RedrawWindow(Some(main), None, None, RDW_FRAME | RDW_INVALIDATE) };
-}
-
-/// Sets up a new main window: no DWM frame or rounded corners, and the
-/// program's icon. Called before it is first shown.
-pub fn init(hwnd: HWND) {
-    MAIN.set(hwnd);
-    let off = DWMNCRP_DISABLED;
-    let square = DWMWCP_DONOTROUND;
-    // SAFETY: our own window; each value is a local of the attribute's
-    // documented type and size.
-    unsafe {
-        let _ =
-            DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, (&raw const off).cast(), size_of_val(&off) as u32);
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&raw const square).cast(),
-            size_of_val(&square) as u32,
-        );
-    }
-    for (which, sprite) in [(ICON_SMALL, &art::ICON_16), (ICON_BIG, &art::ICON_32)] {
-        if let Some(icon) = make_icon(sprite) {
-            // SAFETY: our own window; the icon lives for the process's life.
-            unsafe { SendMessageW(hwnd, WM_SETICON, Some(WPARAM(which as usize)), Some(LPARAM(icon.0 as isize))) };
-        }
-    }
-    // SAFETY: our own window; makes Windows ask for the frame again now
-    // that DWM no longer draws one.
-    let _ = unsafe {
-        SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
-    };
-}
-
-/// An icon from `sprite`: its colours, transparent where it is.
-pub fn make_icon(sprite: &Sprite) -> Option<HICON> {
-    let (w, h) = (sprite.w, sprite.h);
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -h,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut bits = std::ptr::null_mut();
-    // One bit per pixel, rows padded to 16 bits, 1 where transparent.
-    let stride = (w as usize).div_ceil(16) * 2;
-    let mut mask = vec![0u8; stride * h as usize];
-    for y in 0..h {
-        for x in 0..w {
-            if sprite.at(x, y) == 0 {
-                mask[y as usize * stride + x as usize / 8] |= 0x80 >> (x % 8);
-            }
-        }
-    }
-    // SAFETY: `info` describes a top-down 32-bit DIB of w x h; its pixels
-    // are written within that size before the icon copies them; both
-    // bitmaps are deleted once CreateIconIndirect has made its copies.
-    unsafe {
-        let color = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
-        let px = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (w * h) as usize);
-        for y in 0..h {
-            for x in 0..w {
-                px[(y * w + x) as usize] = sprite.at(x, y);
-            }
-        }
-        let mask_bmp = CreateBitmap(w, h, 1, 1, Some(mask.as_ptr().cast()));
-        let ii = ICONINFO { fIcon: BOOL(1), xHotspot: 0, yHotspot: 0, hbmMask: mask_bmp, hbmColor: color };
-        let icon = CreateIconIndirect(&ii).ok();
-        let _ = DeleteObject(color.into());
-        let _ = DeleteObject(mask_bmp.into());
-        icon
-    }
-}
-
-/// Draws the frame of `hwnd` into its window DC.
-pub fn paint(hwnd: HWND) {
-    if frameless(hwnd) {
-        return;
-    }
-    let g = geometry(hwnd);
-    let t = crate::ui::theme_colors();
-    let title = window_text(hwnd);
-    let press = PRESS.get();
-    let pressed = |b: Button| press == Some((b, true));
-    // SAFETY: plain query on our own window.
-    let dpi = unsafe { GetDpiForWindow(hwnd) };
-    let font = draw::fonts(dpi).bold;
-    let (ox, oy) = (g.window.left, g.window.top);
-    let v = g.visible;
-    // The frame in window coordinates, drawn a strip at a time so the
-    // surface stays the size of a strip, not of the window.
-    let strips = [
-        rc(v.left, v.top, v.right, g.client.top),
-        rc(v.left, g.client.bottom, v.right, v.bottom),
-        rc(v.left, g.client.top, g.client.left, g.client.bottom),
-        rc(g.client.right, g.client.top, v.right, g.client.bottom),
-    ];
-    // SAFETY: our own window; the DC is released below.
-    let dc = unsafe { GetWindowDC(Some(hwnd)) };
-    SURFACE.with(|surface| {
-        let mut surface = surface.borrow_mut();
-        for strip in strips {
-            let (w, h) = (strip.right - strip.left, strip.bottom - strip.top);
-            if w <= 0 || h <= 0 || !surface.reserve(w, h) {
-                continue;
-            }
-            let Some(mut p) = surface.painter(g.scale, t) else { continue };
-            let sh = |r: RECT| draw::offset(r, -strip.left, -strip.top);
-            draw_frame(&mut p, &g, t, sh, &title, font, pressed);
-            surface.blit(dc, strip.left - ox, strip.top - oy, rc(0, 0, w, h));
-        }
-    });
-    // SAFETY: pairs GetWindowDC.
-    unsafe { ReleaseDC(Some(hwnd), dc) };
-}
-
+#[expect(clippy::too_many_arguments)]
 fn draw_frame(
     p: &mut draw::Painter,
     g: &Geometry,
     t: &Theme,
     sh: impl Fn(RECT) -> RECT,
     title: &str,
-    font: windows::Win32::Graphics::Gdi::HFONT,
+    font: HFONT,
+    active: bool,
     pressed: impl Fn(Button) -> bool,
 ) {
     let s = g.scale;
     if g.border > 0 {
         let v = sh(g.visible);
         p.window_edge(v);
-        let border = if app_active() { t.active_border } else { t.inactive_border };
+        let border = if active { t.active_border } else { t.inactive_border };
         p.frame(draw::inset(v, 2 * s), border);
         p.frame(draw::inset(v, 3 * s), border);
     }
@@ -386,7 +166,7 @@ fn draw_frame(
     let caption = Caption {
         rect: sh(g.caption),
         title,
-        active: app_active(),
+        active,
         icon: Some(&art::ICON_16),
         buttons: vec![
             (Glyph::Minimize, sh(g.minimize), pressed(Button::Minimize)),
@@ -395,28 +175,6 @@ fn draw_frame(
         ],
     };
     p.caption(&caption, font);
-}
-
-fn window_text(hwnd: HWND) -> String {
-    let mut buf = [0u16; 512];
-    // SAFETY: our own window; the buffer is a local of the length given.
-    let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(hwnd, &mut buf) };
-    String::from_utf16_lossy(&buf[..n.max(0) as usize])
-}
-
-/// Runs the default handler for `msg` without letting it draw the
-/// window: it paints its own caption for some messages, over ours.
-fn default_without_drawing(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    // SAFETY: our own window. Clearing WS_VISIBLE in the style word (not
-    // through ShowWindow) hides nothing, but makes the default handler
-    // skip its drawing; the style is put back at once.
-    unsafe {
-        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_VISIBLE.0 as isize));
-        let r = DefWindowProcW(hwnd, msg, wp, lp);
-        SetWindowLongPtrW(hwnd, GWL_STYLE, style);
-        r
-    }
 }
 
 fn button_at(g: &Geometry, x: i32, y: i32) -> Option<Button> {
@@ -428,119 +186,6 @@ fn button_for_hit(hit: u32) -> Option<Button> {
         HTMINBUTTON => Some(Button::Minimize),
         HTMAXBUTTON => Some(Button::Maximize),
         HTCLOSE => Some(Button::Close),
-        _ => None,
-    }
-}
-
-/// The client point in `lp` in screen coordinates.
-fn client_to_screen(hwnd: HWND, lp: LPARAM) -> (i32, i32) {
-    let mut pt = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
-    // SAFETY: `pt` is a local.
-    let _ = unsafe { windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt) };
-    (pt.x, pt.y)
-}
-
-fn screen_point(lp: LPARAM) -> (i32, i32) {
-    ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32)
-}
-
-/// The main window's frame messages, ahead of its own handling: `Some`
-/// when the message was answered here.
-pub fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
-    match msg {
-        WM_NCCALCSIZE => {
-            // The first rectangle (in both forms of the message) is the
-            // window's new rectangle; it becomes the client's.
-            let r = lp.0 as *mut RECT;
-            if r.is_null() {
-                return Some(LRESULT(0));
-            }
-            // SAFETY: for WM_NCCALCSIZE, lParam points at an
-            // NCCALCSIZE_PARAMS (wParam TRUE) or a RECT (FALSE), both of
-            // which start with the window rectangle, writable for the
-            // message's duration.
-            let window = unsafe { *r };
-            let g = geometry_at(hwnd, window);
-            // SAFETY: as above.
-            unsafe { *r = g.client };
-            Some(LRESULT(0))
-        }
-        WM_NCHITTEST => {
-            let (x, y) = screen_point(lp);
-            Some(LRESULT(geometry(hwnd).hit(x, y, frameless(hwnd)) as isize))
-        }
-        WM_NCPAINT => {
-            paint(hwnd);
-            Some(LRESULT(0))
-        }
-        WM_NCACTIVATE => {
-            // lParam is the window losing or gaining activation in our
-            // place; the app stays active while it is a tool window of
-            // ours.
-            activation_changed(wp.0 != 0, HWND(lp.0 as *mut _));
-            paint(hwnd);
-            // TRUE lets the activation change go ahead.
-            Some(LRESULT(1))
-        }
-        WM_SETTEXT | WM_SETICON => {
-            let r = default_without_drawing(hwnd, msg, wp, lp);
-            paint(hwnd);
-            Some(r)
-        }
-        WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => Some(LRESULT(0)),
-        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK => {
-            let b = button_for_hit(wp.0 as u32)?;
-            PRESS.set(Some((b, true)));
-            // SAFETY: our own window; the capture brings the release here
-            // wherever it happens.
-            unsafe { SetCapture(hwnd) };
-            paint(hwnd);
-            Some(LRESULT(0))
-        }
-        WM_NCLBUTTONUP if button_for_hit(wp.0 as u32).is_some() => Some(LRESULT(0)),
-        WM_MOUSEMOVE => {
-            let (b, over) = PRESS.get()?;
-            let (x, y) = client_to_screen(hwnd, lp);
-            let now = button_at(&geometry(hwnd), x, y) == Some(b);
-            if now != over {
-                PRESS.set(Some((b, now)));
-                paint(hwnd);
-            }
-            Some(LRESULT(0))
-        }
-        WM_LBUTTONUP => {
-            let (b, _) = PRESS.get()?;
-            let (x, y) = client_to_screen(hwnd, lp);
-            let over = button_at(&geometry(hwnd), x, y) == Some(b);
-            // Ends the press through WM_CAPTURECHANGED.
-            // SAFETY: no arguments.
-            let _ = unsafe { ReleaseCapture() };
-            PRESS.set(None);
-            paint(hwnd);
-            if over {
-                // SAFETY: plain query on our own window.
-                let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
-                let cmd = match b {
-                    Button::Minimize => SC_MINIMIZE,
-                    Button::Maximize if zoomed => SC_RESTORE,
-                    Button::Maximize => SC_MAXIMIZE,
-                    Button::Close => SC_CLOSE,
-                };
-                // SAFETY: posting to our own window.
-                let _ = unsafe { PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(cmd as usize), LPARAM(0)) };
-            }
-            Some(LRESULT(0))
-        }
-        WM_CAPTURECHANGED => {
-            PRESS.take()?;
-            paint(hwnd);
-            Some(LRESULT(0))
-        }
-        WM_SIZE => {
-            // Maximising swaps the maximise glyph for the restore glyph.
-            paint(hwnd);
-            None
-        }
         _ => None,
     }
 }

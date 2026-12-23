@@ -13,6 +13,7 @@ mod chrome;
 mod codec;
 mod commands;
 mod draw;
+mod frame;
 mod recovery;
 mod scrollbar;
 mod settings;
