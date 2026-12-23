@@ -2,6 +2,8 @@
 //! pixel: every kind, with no pen, cosmetic and wide solid pens and
 //! inside frame pens, with and without a brush.
 
+#![cfg(windows)]
+
 mod common;
 
 use common::{MILLION, cases};

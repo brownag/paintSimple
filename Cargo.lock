@@ -467,8 +467,6 @@ dependencies = [
  "miniz_oxide 0.8.9",
  "paint-core",
  "resvg",
- "windows",
- "windows-core",
 ]
 
 [[package]]
