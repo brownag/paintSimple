@@ -1,9 +1,12 @@
-//! PNG and JPEG, and the pixel layouts they are written from. GIF and TIFF
-//! have no encoder wired in yet, so each returns an error.
+//! PNG, JPEG, GIF and TIFF, and the pixel layouts each is written from.
+
+use std::io::Cursor;
 
 use jpeg_encoder::{ColorType, Encoder, PixelDensity, SamplingFactor};
 use paint_core::editor::Pixels;
 use paint_core::quantize;
+use tiff::encoder::{Compression, Rational, TiffEncoder, colortype};
+use tiff::tags::{ResolutionUnit, Tag};
 
 use super::{Error, util};
 
@@ -89,12 +92,64 @@ pub fn jpeg(img: &Pixels) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-/// A GIF of at most 256 colours.
-pub fn gif(_img: &Pixels) -> Result<Vec<u8>, Error> {
-    Err(Error::Bad("no encoder yet"))
+/// A GIF: pixels under half alpha become the transparent index, the rest
+/// are drawn over white and quantised to the palette's other entries.
+pub fn gif(img: &Pixels) -> Result<Vec<u8>, Error> {
+    let failed = |_| Error::Bad("GIF encoder");
+    let (Ok(width), Ok(height)) = (u16::try_from(img.width), u16::try_from(img.height)) else {
+        return Err(Error::Message("A GIF picture can be at most 65535 pixels wide or high.".to_string()));
+    };
+    let clear = |c: u32| c >> 24 < 128;
+    let opaque: Vec<u32> = img.pixels.iter().filter(|&&c| !clear(c)).map(|&c| util::over_white(c)).collect();
+    let has_clear = opaque.len() < img.pixels.len();
+    let q = if opaque.is_empty() {
+        quantize::Quantized { palette: Vec::new(), indices: Vec::new() }
+    } else {
+        quantize::quantize(&opaque, if has_clear { 255 } else { 256 })
+    };
+    let mut palette = q.palette;
+    let clear_index = palette.len() as u8;
+    if has_clear {
+        palette.push(0);
+    }
+    let mut next = q.indices.iter();
+    let indices: Vec<u8> =
+        img.pixels.iter().map(|&c| if clear(c) { clear_index } else { *next.next().unwrap_or(&0) }).collect();
+    let table: Vec<u8> = palette.iter().flat_map(|&c| [(c >> 16) as u8, (c >> 8) as u8, c as u8]).collect();
+    let mut out = Vec::new();
+    let mut encoder = gif::Encoder::new(&mut out, width, height, &table).map_err(failed)?;
+    let frame = gif::Frame {
+        width,
+        height,
+        buffer: indices.into(),
+        transparent: has_clear.then_some(clear_index),
+        ..gif::Frame::default()
+    };
+    encoder.write_frame(&frame).map_err(failed)?;
+    encoder.into_inner().map_err(|_| Error::Bad("GIF encoder"))?;
+    Ok(out)
 }
 
-/// An LZW-compressed TIFF.
-pub fn tiff(_img: &Pixels) -> Result<Vec<u8>, Error> {
-    Err(Error::Bad("no encoder yet"))
+/// An LZW-compressed TIFF: 24 bits, or 32 with (unassociated) alpha when
+/// any pixel is translucent.
+pub fn tiff(img: &Pixels) -> Result<Vec<u8>, Error> {
+    let failed = |_| Error::Bad("TIFF encoder");
+    let mut out = Cursor::new(Vec::new());
+    let mut encoder = TiffEncoder::new(&mut out).map_err(failed)?.with_compression(Compression::Lzw);
+    let dpi = Rational { n: 96, d: 1 };
+    if translucent(img) {
+        let data: Vec<u8> =
+            img.pixels.iter().flat_map(|&c| [(c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8]).collect();
+        let mut image = encoder.new_image::<colortype::RGBA8>(img.width, img.height).map_err(failed)?;
+        // The crate's `extra_samples` would add a fifth sample; this only
+        // says what the fourth is (2: unassociated alpha).
+        image.encoder().write_tag(Tag::ExtraSamples, &[2u16][..]).map_err(failed)?;
+        image.resolution(ResolutionUnit::Inch, dpi);
+        image.write_data(&data).map_err(failed)?;
+    } else {
+        let mut image = encoder.new_image::<colortype::RGB8>(img.width, img.height).map_err(failed)?;
+        image.resolution(ResolutionUnit::Inch, dpi);
+        image.write_data(&rgb(img)).map_err(failed)?;
+    }
+    Ok(out.into_inner())
 }
