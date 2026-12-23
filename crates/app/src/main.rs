@@ -12,6 +12,7 @@ mod art;
 mod chrome;
 mod codec;
 mod commands;
+mod draw;
 mod scrollbar;
 mod settings;
 mod shared;
