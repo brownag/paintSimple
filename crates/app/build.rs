@@ -16,5 +16,8 @@ fn main() {
 fn version_macros() -> [String; 2] {
     let v = env!("CARGO_PKG_VERSION");
     let numbers = v.split(['-', '+']).next().unwrap_or(v).replace('.', ",");
-    [format!("VERSION_NUMBERS={numbers},0"), format!("VERSION_STRING=\"{v}\"")]
+    // windres, the resource compiler of the GNU targets, takes the quotes off
+    // a definition unless each has a backslash before it.
+    let quote = if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") { "\\\"" } else { "\"" };
+    [format!("VERSION_NUMBERS={numbers},0"), format!("VERSION_STRING={quote}{v}{quote}")]
 }
