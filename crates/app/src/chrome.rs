@@ -1,9 +1,8 @@
 //! The Windows 98 chrome around the canvas: the tool box with the options
 //! box under its buttons, the colour box and the status bar. Every size is
 //! in pixels at 100% and is multiplied by the integer UI scale. The chrome
-//! is drawn with the CPU into a DIB section, the art enlarged with
-//! nearest-neighbour so it stays crisp at any DPI; only the status bar's
-//! text goes through GDI.
+//! is drawn with the CPU into plain memory, the art enlarged with
+//! nearest-neighbour so it stays crisp at any DPI.
 //!
 //! The tool buttons, the options box and its choosers follow jspaint's
 //! `classic.css`, `$ToolBox.js` and `tool-options.js` (MIT; see
@@ -11,21 +10,16 @@
 //! at 100%, and each chooser draws its items as jspaint does. The bevels'
 //! corners follow Paint 98's, which CSS borders cannot express.
 
+use crate::art::{self, Sprite};
+use crate::settings::Parts;
+use crate::shared::Theme;
+use crate::sys::{DRAW_TEXT_FORMAT, DT_LEFT, DT_NOCLIP, DT_NOPREFIX, DT_SINGLELINE, RECT};
+use crate::uitext::{self, HFONT};
 use paint_core::ToolId;
 use paint_core::brush::{AIRBRUSH_SIZES, BRUSH_OPTIONS, Brush, ERASER_SIZES};
 use paint_core::editor::{FillStyle, MAGNIFIER_ZOOMS, Options, STROKE_WIDTHS};
 use paint_core::paint::Swatch;
 use paint_core::render::{CHECKER_CELL, CHECKER_DARK, CHECKER_LIGHT};
-use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, GdiFlush, HBITMAP, HDC, HFONT, HGDIOBJ, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
-    TextOutW,
-};
-
-use crate::art::{self, Sprite};
-use crate::shared::{Theme, colorref};
-use crate::ui::Parts;
 
 /// Tool buttons; the Zoom To Window button follows them, and the Normal
 /// Size button sits beside it.
@@ -538,7 +532,7 @@ const NORMAL_SIZE_GLYPH: [&str; 16] = [
 ];
 
 /// The backbuffer's pixels for drawing with the CPU: rows of `0xAARRGGBB`
-/// (the blit ignores alpha), `w` apart.
+/// (whoever presents them ignores alpha), `w` apart.
 pub struct Canvas<'a> {
     px: &'a mut [u32],
     w: i32,
@@ -556,6 +550,12 @@ impl Canvas<'_> {
             let row = (y * self.w) as usize;
             self.px[row + x0 as usize..row + x1 as usize].fill(c);
         }
+    }
+
+    /// `text` in `r` with DrawText's `flags`, in `color`.
+    pub fn text(&mut self, r: RECT, text: &str, font: HFONT, color: u32, flags: DRAW_TEXT_FORMAT) {
+        let all = rc(0, 0, self.w, self.h);
+        uitext::draw(self.px, self.w, self.h, all, r, text, font, color, flags);
     }
 }
 
@@ -969,137 +969,57 @@ pub fn paint(buf: &mut Backbuffer, l: &Layout, t: &Theme, font: HFONT, font_h: i
                 }
             }
         }
-    }
-    if !intersects(&l.status, &dirty) {
-        return;
-    }
-    let hdc = buf.dc();
-    // SAFETY: our memory DC; the font outlives the paint and stays
-    // selected only until the next paint selects it again or the buffer
-    // is dropped, which deletes the DC first.
-    unsafe {
-        SelectObject(hdc, font.into());
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, colorref(t.text));
-    }
-    for (r, text) in panels.iter().zip([&st.message, &st.position, &st.color, &st.size, &st.zoom]) {
-        if r.right - r.left <= 2 * s {
-            continue;
+        if !intersects(&l.status, &dirty) {
+            return;
         }
-        let y = r.top + (r.bottom - r.top - font_h) / 2;
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        // SAFETY: our memory DC; the string outlives the call.
-        unsafe {
-            let _ = TextOutW(hdc, r.left + 3 * s, y, &wide);
+        for (r, text) in panels.iter().zip([&st.message, &st.position, &st.color, &st.size, &st.zoom]) {
+            if r.right - r.left <= 2 * s {
+                continue;
+            }
+            let y = r.top + (r.bottom - r.top - font_h) / 2;
+            let at = rc(r.left + 3 * s, y, canvas.w, y + font_h);
+            canvas.text(at, text, font, t.text, DT_LEFT | DT_SINGLELINE | DT_NOCLIP | DT_NOPREFIX);
         }
     }
 }
 
-/// An off-screen 32-bit DIB section the chrome is drawn into before one
-/// blit, so a repaint never shows half-drawn chrome. The CPU draws into
-/// its memory and GDI writes the text.
+/// An off-screen buffer the chrome is drawn into before it is presented
+/// whole, so a repaint never shows half-drawn chrome.
 pub struct Backbuffer {
-    dc: HDC,
-    bmp: HBITMAP,
-    old: HGDIOBJ,
-    bits: *mut u32,
+    px: Vec<u32>,
     w: i32,
     h: i32,
 }
 
 impl Backbuffer {
     pub fn new() -> Self {
-        // SAFETY: a screen-compatible memory DC; freed in drop.
-        let dc = unsafe { CreateCompatibleDC(None) };
-        Self { dc, bmp: HBITMAP::default(), old: HGDIOBJ::default(), bits: std::ptr::null_mut(), w: 0, h: 0 }
+        Self { px: Vec::new(), w: 0, h: 0 }
     }
 
     /// Makes the buffer at least `w` x `h`; a new one starts black, so
     /// the caller repaints all of it.
     pub fn reserve(&mut self, w: i32, h: i32) {
-        if w <= self.w && h <= self.h && !self.bmp.is_invalid() {
+        if w <= self.w && h <= self.h && !self.px.is_empty() {
             return;
         }
-        self.free();
         let (w, h) = (w.max(1), h.max(1));
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        // SAFETY: `info` describes a top-down 32-bit DIB; its memory,
-        // returned in `bits`, lives until the bitmap is deleted in `free`.
-        // The bitmap is selected into our DC, which `free` undoes first.
-        unsafe {
-            if let Ok(bmp) = CreateDIBSection(Some(self.dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
-                && !bits.is_null()
-            {
-                self.bmp = bmp;
-                self.old = SelectObject(self.dc, bmp.into());
-                self.bits = bits.cast();
-                self.w = w;
-                self.h = h;
-            }
-        }
+        self.px = vec![0; (w * h) as usize];
+        self.w = w;
+        self.h = h;
     }
 
-    pub fn dc(&self) -> HDC {
-        self.dc
-    }
-
-    /// The pixels, for drawing with the CPU; `None` if the buffer could
-    /// not be made. No GDI call may draw into [`dc`](Self::dc) while the
-    /// canvas lives.
+    /// The pixels, for drawing into; `None` before the first
+    /// [`reserve`](Self::reserve).
     pub fn canvas(&mut self) -> Option<Canvas<'_>> {
-        if self.bits.is_null() {
+        if self.px.is_empty() {
             return None;
         }
-        // SAFETY: GdiFlush finishes GDI's queued drawing into the bitmap
-        // before the CPU touches it. The DIB section holds w x h pixels at
-        // `bits` until `free`, which needs `&mut self`, as does this
-        // borrow.
-        unsafe {
-            let _ = GdiFlush();
-            let px = std::slice::from_raw_parts_mut(self.bits, (self.w * self.h) as usize);
-            Some(Canvas { px, w: self.w, h: self.h })
-        }
+        Some(Canvas { px: &mut self.px, w: self.w, h: self.h })
     }
 
-    pub fn blit(&self, to: HDC, r: RECT) {
-        // SAFETY: both DCs are valid for the call.
-        let _ = unsafe {
-            BitBlt(to, r.left, r.top, r.right - r.left, r.bottom - r.top, Some(self.dc), r.left, r.top, SRCCOPY)
-        };
-    }
-
-    fn free(&mut self) {
-        if !self.bmp.is_invalid() {
-            // SAFETY: restore the DC's original bitmap, then delete ours.
-            unsafe {
-                SelectObject(self.dc, self.old);
-                let _ = DeleteObject(self.bmp.into());
-            }
-            self.bmp = HBITMAP::default();
-            self.bits = std::ptr::null_mut();
-            self.w = 0;
-            self.h = 0;
-        }
-    }
-}
-
-impl Drop for Backbuffer {
-    fn drop(&mut self) {
-        self.free();
-        // SAFETY: created in new, deleted once.
-        let _ = unsafe { DeleteDC(self.dc) };
+    /// The pixels and their width, for whoever presents them.
+    pub fn pixels(&self) -> (&[u32], i32) {
+        (&self.px, self.w)
     }
 }
 

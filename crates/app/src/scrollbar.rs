@@ -7,10 +7,9 @@
 //! owns the window, its timer and the mouse capture, and scrolls the view
 //! to the positions these functions return.
 
-use paint_core::View;
-use windows::Win32::Foundation::RECT;
-
 use crate::chrome::{Painter, contains, inset, rc};
+use crate::sys::RECT;
+use paint_core::View;
 
 /// A bar's thickness and an arrow button's length, at 100%.
 pub const SIZE: i32 = 16;
