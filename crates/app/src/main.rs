@@ -14,6 +14,7 @@ mod codec;
 mod commands;
 mod draw;
 mod frame;
+mod panel;
 mod recovery;
 mod scrollbar;
 mod settings;
