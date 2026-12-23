@@ -1,9 +1,11 @@
-//! PNG, JPEG, GIF and TIFF. No encoder is wired in yet, so each returns
-//! an error; the pixel layouts they will write from are here.
+//! PNG and JPEG, and the pixel layouts they are written from. GIF and TIFF
+//! have no encoder wired in yet, so each returns an error.
 
+use jpeg_encoder::{ColorType, Encoder, PixelDensity, SamplingFactor};
 use paint_core::editor::Pixels;
+use paint_core::quantize;
 
-use super::Error;
+use super::{Error, util};
 
 /// JPEG quality, 0 to 1: a browser's default for `canvas.toBlob`, and so
 /// jspaint's.
@@ -31,18 +33,60 @@ fn pack(indices: &[u8], w: u32, bits: u32) -> (u32, Vec<u8>) {
     (stride, out)
 }
 
-fn bgr(img: &Pixels) -> Vec<u8> {
-    img.pixels.iter().flat_map(|&c| [c as u8, (c >> 8) as u8, (c >> 16) as u8]).collect()
+fn rgb(img: &Pixels) -> Vec<u8> {
+    img.pixels.iter().flat_map(|&c| [(c >> 16) as u8, (c >> 8) as u8, c as u8]).collect()
 }
 
-/// A lossless PNG.
-pub fn png(_img: &Pixels) -> Result<Vec<u8>, Error> {
-    Err(Error::Bad("no encoder yet"))
+/// A lossless PNG in the narrowest layout that holds the picture: a
+/// palette (1 to 8 bits, its alpha in tRNS) when the picture has at most
+/// 256 colours, else 24 bits, or 32 with alpha when any pixel is
+/// translucent.
+pub fn png(img: &Pixels) -> Result<Vec<u8>, Error> {
+    let failed = |_| Error::Bad("PNG encoder");
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, img.width, img.height);
+    // 96 dpi, in pixels per metre.
+    encoder.set_pixel_dims(Some(png::PixelDimensions { xppu: 3780, yppu: 3780, unit: png::Unit::Meter }));
+    let data = if let Some(q) = quantize::exact(&img.pixels, 256) {
+        let (bits, depth) = match q.palette.len() {
+            0..=2 => (1, png::BitDepth::One),
+            3..=4 => (2, png::BitDepth::Two),
+            5..=16 => (4, png::BitDepth::Four),
+            _ => (8, png::BitDepth::Eight),
+        };
+        encoder.set_color(png::ColorType::Indexed);
+        encoder.set_depth(depth);
+        encoder.set_palette(
+            q.palette.iter().flat_map(|&c| [(c >> 16) as u8, (c >> 8) as u8, c as u8]).collect::<Vec<_>>(),
+        );
+        if q.palette.iter().any(|&c| c >> 24 != 255) {
+            encoder.set_trns(q.palette.iter().map(|&c| (c >> 24) as u8).collect::<Vec<_>>());
+        }
+        pack(&q.indices, img.width, bits).1
+    } else if translucent(img) {
+        encoder.set_color(png::ColorType::Rgba);
+        img.pixels.iter().flat_map(|&c| [(c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8]).collect()
+    } else {
+        encoder.set_color(png::ColorType::Rgb);
+        rgb(img)
+    };
+    let mut writer = encoder.write_header().map_err(failed)?;
+    writer.write_image_data(&data).map_err(failed)?;
+    writer.finish().map_err(failed)?;
+    Ok(out)
 }
 
-/// A JPEG of the picture drawn over white.
-pub fn jpeg(_img: &Pixels) -> Result<Vec<u8>, Error> {
-    Err(Error::Bad("no encoder yet"))
+/// A JPEG of the picture drawn over white, its colour at full resolution.
+pub fn jpeg(img: &Pixels) -> Result<Vec<u8>, Error> {
+    let (Ok(width), Ok(height)) = (u16::try_from(img.width), u16::try_from(img.height)) else {
+        return Err(Error::Message("A JPEG picture can be at most 65535 pixels wide or high.".to_string()));
+    };
+    let mut out = Vec::new();
+    let mut encoder = Encoder::new(&mut out, (JPEG_QUALITY * 100.0).round() as u8);
+    encoder.set_sampling_factor(SamplingFactor::F_1_1);
+    encoder.set_density(PixelDensity::dpi(96));
+    encoder.encode(&rgb(&util::flatten(img)), width, height, ColorType::Rgb).map_err(|_| Error::Bad("JPEG encoder"))?;
+    Ok(out)
 }
 
 /// A GIF of at most 256 colours.

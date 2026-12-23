@@ -23,6 +23,7 @@
 mod bmp;
 mod common;
 mod encode;
+mod exif;
 mod exr;
 mod hdr;
 mod icns;
