@@ -1,42 +1,15 @@
 //! Command-line options: a file to open, and options for tests and the
-//! measurement harness: window placement without activation, a fixed
-//! presenter, a timing log, a settings folder of their own and unattended
-//! message boxes.
+//! measurement harness: window placement without activation, a timing log,
+//! a settings folder of their own and unattended message boxes.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Presenter {
-    /// GDI until the GPU swap chain is ready, then the swap chain.
-    Auto,
-    /// GDI only; no GPU device is created.
-    Gdi,
-    /// The swap chain only; nothing is drawn before it is ready.
-    Flip,
-}
-
 #[derive(Clone, Debug)]
 pub struct Args {
-    pub presenter: Presenter,
-    /// Flip presenter, for measurements: `--tearing` tears every frame the
-    /// system allows, view moves included; `--no-tearing` none. Without
-    /// either, Extras > Low-Latency Drawing decides (see `flip`).
-    pub tearing: Option<bool>,
-    /// Flip presenter, frames not torn: the sync interval passed to
-    /// `Present`. 0 (the default) hands DWM the newest frame at once,
-    /// replacing one still queued, which shortened click-to-frame in
-    /// research/measurements.md; 1 waits for vblank and rules out tearing.
-    /// Frames are drawn only on change and paced by the frame-latency
-    /// waitable object, so 0 never spins.
-    pub interval: u32,
     /// Outer window rectangle in physical pixels: x, y, width, height.
     pub pos: Option<(i32, i32, i32, i32)>,
     pub noactivate: bool,
-    /// Keep DWM's window transitions, which are off by default: the open
-    /// animation shows a new window's content in its own colours only once
-    /// it ends. For comparisons with programs that keep them.
-    pub transitions: bool,
     pub topmost: bool,
     /// Starting zoom in percent.
     pub zoom_pct: u32,
@@ -61,12 +34,8 @@ pub const DEFAULT_SIZE: (u32, u32) = (683, 384);
 
 pub fn parse() -> Args {
     let mut a = Args {
-        presenter: Presenter::Auto,
-        tearing: None,
-        interval: 0,
         pos: None,
         noactivate: false,
-        transitions: false,
         topmost: false,
         zoom_pct: 100,
         size: DEFAULT_SIZE,
@@ -82,18 +51,7 @@ pub fn parse() -> Args {
     let mut it = std::env::args_os().skip(1);
     while let Some(raw) = it.next() {
         match raw.to_string_lossy().as_ref() {
-            "--presenter" => {
-                a.presenter = match text(it.next()).as_deref() {
-                    Some("gdi") => Presenter::Gdi,
-                    Some("flip") => Presenter::Flip,
-                    _ => Presenter::Auto,
-                }
-            }
-            "--tearing" => a.tearing = Some(true),
-            "--no-tearing" => a.tearing = Some(false),
-            "--interval" => a.interval = text(it.next()).and_then(|s| s.parse().ok()).unwrap_or(0).min(1),
             "--noactivate" => a.noactivate = true,
-            "--transitions" => a.transitions = true,
             "--topmost" => a.topmost = true,
             "--exit-after-first-frame" => a.exit_after_first_frame = true,
             "--pos" => {

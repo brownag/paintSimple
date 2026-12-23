@@ -144,7 +144,7 @@ fn intersect(a: RECT, b: RECT) -> RECT {
 }
 
 #[expect(clippy::too_many_arguments)]
-fn draw_frame(
+pub(crate) fn draw_frame(
     p: &mut draw::Painter,
     g: &Geometry,
     t: &Theme,
