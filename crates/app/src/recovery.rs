@@ -1,8 +1,10 @@
 //! Crash recovery (PLAN.md, jspaint extras: Local autosave). While the
-//! picture has unsaved changes, a copy is written in the background to
-//! `%LOCALAPPDATA%\paintSimple\recovery` (or `recovery` in the folder
-//! `Args::data_dir` names); it is removed once the picture is saved or its changes are
-//! discarded, and when the program exits. At the next start, a copy left by
+//! picture has unsaved changes, a copy is written in the background to the
+//! folder `paths::recovery_dir` gives (`%LOCALAPPDATA%\paintSimple\recovery`
+//! on Windows, `$XDG_STATE_HOME/paintSimple/recovery` on Linux,
+//! `~/Library/Application Support/paintSimple/recovery` on macOS; or
+//! `recovery` in the folder `Args::data_dir` names); it is removed once the
+//! picture is saved or its changes are discarded, and when the program exits. At the next start, a copy left by
 //! a program that is no longer running is offered back.
 //!
 //! Each running program has an id, its process id and start time, and up to
@@ -28,7 +30,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::codec::{self, SaveFormat};
-use crate::settings::write_atomic;
+use crate::settings::{line_value, write_atomic};
 use paint_core::NodeId;
 use paint_core::editor::Pixels;
 
@@ -53,8 +55,10 @@ pub struct Meta {
 impl Meta {
     pub fn to_text(&self) -> String {
         let mut s = String::new();
-        if let Some(p) = &self.path {
-            s.push_str(&format!("path={}\n", p.to_string_lossy()));
+        // A path that cannot be written as it is would name another file,
+        // so the picture is then recovered as untitled.
+        if let Some(p) = self.path.as_deref().and_then(line_value) {
+            s.push_str(&format!("path={p}\n"));
         }
         s.push_str(&format!("transparent={}\n", u8::from(self.transparent)));
         s
@@ -363,6 +367,20 @@ mod tests {
         let m = Meta { path: Some(PathBuf::from(r"C:\Pictures\a=b.png")), transparent: true };
         assert_eq!(Meta::parse(&m.to_text()), m);
         assert_eq!(Meta::parse(""), Meta::default());
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_written_as_it_is_is_left_out() {
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut paths = vec![PathBuf::from("/p/a\nb.png"), PathBuf::from("/p/a.png\r")];
+        #[cfg(unix)]
+        paths.push(PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(
+            b"/p/\xff.png".to_vec(),
+        )));
+        for p in paths {
+            let m = Meta { path: Some(p), transparent: true };
+            assert_eq!(Meta::parse(&m.to_text()), Meta { path: None, transparent: true });
+        }
     }
 
     #[test]
