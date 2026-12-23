@@ -8,6 +8,12 @@
 #![allow(dead_code)]
 
 mod args;
+mod art;
+mod commands;
+mod settings;
+mod shared;
+mod sys;
+mod uitext;
 mod widgets;
 
 fn main() {
