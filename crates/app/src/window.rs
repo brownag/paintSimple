@@ -949,7 +949,10 @@ fn wait_for<T>(mut answer: impl FnMut() -> Option<T>) -> T {
         if let Some(a) = answer() {
             return a;
         }
-        for e in wait(None) {
+        // Not `wait(None)`: the portal answers over D-Bus, which SDL reads
+        // only when it pumps, and an idle wait pumps for it only every three
+        // seconds.
+        for e in wait(Some(Instant::now() + Duration::from_millis(50))) {
             let input = matches!(
                 e,
                 Event::Move { .. } | Event::Button { .. } | Event::Wheel { .. } | Event::Key { .. } | Event::Text(_)
@@ -1246,6 +1249,19 @@ mod tests {
             (asked > 1).then_some(())
         });
         assert_eq!(IDLED.with(|i| i.take()), [Event::Close]);
+
+        // An answer that wakes nothing, as the portal's waits unread, is
+        // still seen soon.
+        let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let set = ready.clone();
+        let later = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            set.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let asked_at = Instant::now();
+        wait_for(|| ready.load(std::sync::atomic::Ordering::Acquire).then_some(()));
+        assert!(asked_at.elapsed() < Duration::from_millis(500), "{:?}", asked_at.elapsed());
+        later.join().unwrap();
 
         close();
         assert_eq!(size(), (0, 0));
