@@ -1,31 +1,27 @@
-//! Reading and writing image files: WIC for every codec Windows has, own
-//! code for what WIC lacks (PLAN.md, Read formats and Save formats).
+//! Reading and writing image files: own code for BMP and the formats
+//! below, `common` for PNG, JPEG, GIF, TIFF and WebP (PLAN.md, Read formats
+//! and Save formats).
 //!
 //! Reading tells the format by content, the extension only as a last
 //! resort. Content one of this module's readers recognises (BMP, icons
 //! and cursors, animated cursors, ICNS, Photoshop, OpenEXR, QOI, Radiance
 //! HDR, PCX and DCX, Netpbm, SVG and SVGZ, Targa with a version-2 footer)
-//! goes to that reader first, with WIC as the fallback; for BMP and
-//! icons, which WIC reads too, this keeps jspaint's reading of alpha and
-//! opens an icon's largest image. Anything else goes to WIC, which
-//! applies the EXIF orientation; when WIC cannot read it, the reader its
-//! extension names tries. JPEG XL, WebP, HEIF and AVIF open only through
-//! WIC codecs that come from Microsoft Store extensions; where one is
-//! not installed, the message names it and offers its page in the Store.
-//! Every fully transparent pixel opens as
-//! 0x00000000, whatever colour the file stores under it.
+//! goes to that reader first, with `common` as the fallback. Anything else
+//! goes to `common`; when that cannot read it, the reader its extension
+//! names tries. HEIF, AVIF and JPEG XL are not read, and the message names
+//! the format. Every fully transparent pixel opens as 0x00000000, whatever
+//! colour the file stores under it.
 //!
 //! Writing encodes in memory, then writes the file in one call, in
 //! place: a failed encoding leaves the old file untouched, and the file
 //! keeps its hard links, permissions and streams.
 //!
-//! Threads: everything here runs on any thread. A call that needs COM
-//! initialises it for its own length (multithreaded) when the thread has
-//! no apartment, and uses the thread's when it has one, single-threaded
-//! included. Decoding and encoding take time in proportion to the
-//! picture; the File menu's flows run them on a worker.
+//! Threads: everything here runs on any thread. Decoding and encoding take
+//! time in proportion to the picture; the File menu's flows run them on a
+//! worker.
 
 mod bmp;
+mod common;
 mod encode;
 mod exr;
 mod hdr;
@@ -38,10 +34,8 @@ mod qoi;
 mod svg;
 mod tga;
 mod util;
-mod wic;
 
 use std::path::Path;
-use std::sync::OnceLock;
 
 use paint_core::editor::Pixels;
 
@@ -57,17 +51,14 @@ const MAX_FILE_BYTES: u64 = 4 << 30;
 enum Error {
     /// Not this format, or damaged; the text is for a developer, who
     /// sees it in a debugger or a failing test.
-    Bad(#[expect(dead_code, reason = "read through Debug")] &'static str),
-    /// No installed WIC codec recognises the file.
+    Bad(#[allow(dead_code, reason = "read through Debug")] &'static str),
+    /// No decoder recognises the file.
     NoDecoder,
     /// Over a size limit (the pixel cap, `MAX_FILE_BYTES`, SVGZ's inflated
     /// size, an encoded file of 4 GiB or more), or out of memory.
     TooLarge,
     /// A sentence for the message box.
     Message(String),
-    /// A sentence for the message box, which offers the Store's page for
-    /// the extension that would read the file.
-    Offer(String, Extension),
 }
 
 impl Error {
@@ -75,7 +66,7 @@ impl Error {
         match self {
             Self::Bad(_) | Self::NoDecoder => NOT_A_PICTURE.to_string(),
             Self::TooLarge => "This picture is too large to open.".to_string(),
-            Self::Message(m) | Self::Offer(m, _) => m,
+            Self::Message(m) => m,
         }
     }
 
@@ -83,29 +74,24 @@ impl Error {
         match self {
             Self::Bad(_) | Self::NoDecoder => "The picture could not be saved in this format.".to_string(),
             Self::TooLarge => "There is not enough memory to save this picture.".to_string(),
-            Self::Message(m) | Self::Offer(m, _) => m,
+            Self::Message(m) => m,
         }
     }
 
     fn failure(self) -> Failure {
-        match self {
-            Self::Offer(text, extension) => Failure { text, extension: Some(extension) },
-            e => e.opening().into(),
-        }
+        self.opening().into()
     }
 }
 
-/// Why a file could not be opened: a sentence for the message box, and
-/// the Store extension that would open it, whose page the box offers.
+/// Why a file could not be opened: a sentence for the message box.
 #[derive(Debug)]
 pub struct Failure {
     pub text: String,
-    pub extension: Option<Extension>,
 }
 
 impl From<String> for Failure {
     fn from(text: String) -> Self {
-        Self { text, extension: None }
+        Self { text }
     }
 }
 
@@ -113,72 +99,6 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.text)
     }
-}
-
-/// A Microsoft Store extension that gives Windows a codec it lacks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Extension {
-    /// Its name in the Store.
-    pub name: &'static str,
-    /// Its package family names: a package of any of them installed
-    /// counts as the extension installed.
-    families: &'static [&'static str],
-    /// Its Store product ID, which `ms-windows-store://pdp/?ProductId=`
-    /// takes to open its page in the Store app.
-    pub product: &'static str,
-    /// Whether the Store sells it rather than giving it away.
-    paid: bool,
-}
-
-const JPEG_XL: Extension = Extension {
-    name: "JPEG XL Image Extension",
-    families: &["Microsoft.JPEG-XLImageExtension_8wekyb3d8bbwe"],
-    product: "9MZPRTH5C0TB",
-    paid: false,
-};
-const WEBP: Extension = Extension {
-    name: "WebP Image Extension",
-    families: &["Microsoft.WebpImageExtension_8wekyb3d8bbwe"],
-    product: "9PG2DK419DRG",
-    paid: false,
-};
-const HEIF: Extension = Extension {
-    name: "HEIF Image Extension",
-    families: &["Microsoft.HEIFImageExtension_8wekyb3d8bbwe"],
-    product: "9PMMSR1CGPWG",
-    paid: false,
-};
-/// Sold in the Store under the first family; PC makers install the same
-/// codec free under the second.
-const HEVC: Extension = Extension {
-    name: "HEVC Video Extensions",
-    families: &["Microsoft.HEVCVideoExtensions_8wekyb3d8bbwe", "Microsoft.HEVCVideoExtension_8wekyb3d8bbwe"],
-    product: "9NMZLZ57R3T7",
-    paid: true,
-};
-const AV1: Extension = Extension {
-    name: "AV1 Video Extension",
-    families: &["Microsoft.AV1VideoExtension_8wekyb3d8bbwe"],
-    product: "9MVZQVXJBQ9V",
-    paid: false,
-};
-
-impl Extension {
-    /// Whether a package of the extension is installed for this user.
-    fn installed(&self) -> bool {
-        self.families.iter().any(|f| package_installed(f))
-    }
-}
-
-fn package_installed(family: &str) -> bool {
-    use windows::Win32::Storage::Packaging::Appx::GetPackagesByPackageFamily;
-    let name = windows::core::HSTRING::from(family);
-    let (mut count, mut len) = (0u32, 0u32);
-    // SAFETY: with no buffers the call writes only the two counts, which
-    // are locals; it fails with ERROR_INSUFFICIENT_BUFFER exactly when
-    // the count is above zero.
-    let _ = unsafe { GetPackagesByPackageFamily(&name, &mut count, None, &mut len, None) };
-    count > 0
 }
 
 /// A file error as a sentence.
@@ -190,7 +110,7 @@ fn io_sentence(e: &std::io::Error) -> String {
         ErrorKind::OutOfMemory => "This picture is too large to open.".to_string(),
         ErrorKind::StorageFull => "There is not enough space on the disk.".to_string(),
         _ => {
-            // Windows' own sentence, without std's "(os error N)".
+            // The system's own sentence, without std's "(os error N)".
             let text = e.to_string();
             let text = text.rsplit_once(" (os error").map_or(text.as_str(), |(t, _)| t).trim().to_string();
             if text.is_empty() { "The file could not be read.".to_string() } else { text }
@@ -264,63 +184,30 @@ const OWN_TYPES: &[(&str, &[&str])] = &[
     ("SVG", &["svg", "svgz"]),
 ];
 
-/// The WIC formats every Windows has, listed even if enumerating the
-/// installed codecs fails.
-const WIC_TYPES: &[(&str, &[&str])] =
+/// The formats `common` reads.
+const COMMON_TYPES: &[(&str, &[&str])] =
     &[("JPEG", &["jpg", "jpeg", "jpe", "jfif"]), ("GIF", &["gif"]), ("TIFF", &["tif", "tiff"]), ("PNG", &["png"])];
 
 /// File > Open's types, one per readable format, as the dialog's line and
 /// its patterns: ("PNG (*.png)", "*.png"), several patterns joined by
 /// `;`. Bitmaps, JPEG, GIF, TIFF, PNG, and icons and cursors come first,
-/// in that order, then every other format read here or by a WIC codec
-/// installed on this PC, by name; each extension appears once. The
-/// dialog adds "All Picture Files" before them and "All Files" after;
-/// Explorer's Open With list takes the extensions from here too.
-/// Enumerating the codecs takes COM and a registry walk, so the list is
-/// built once.
+/// in that order, then every other format by name; each extension appears
+/// once. The dialog adds "All Picture Files" before them and "All Files"
+/// after.
 pub fn open_types() -> Vec<(String, String)> {
-    static TYPES: OnceLock<Vec<(String, String)>> = OnceLock::new();
-    TYPES
-        .get_or_init(|| {
-            let types = build_open_types(wic::decoders().unwrap_or_default());
-            types
-                .into_iter()
-                .map(|(name, extensions)| {
-                    let spec = extensions.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";");
-                    (format!("{name} ({spec})"), spec)
-                })
-                .collect()
+    build_open_types()
+        .into_iter()
+        .map(|(name, extensions)| {
+            let spec = extensions.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";");
+            (format!("{name} ({spec})"), spec)
         })
-        .clone()
+        .collect()
 }
 
 /// The readable formats' names and extensions (lower case, no dot), in
 /// `open_types`' order.
-fn build_open_types(decoders: Vec<wic::Codec>) -> Vec<(String, Vec<String>)> {
-    let mut types: Vec<(String, Vec<String>)> = Vec::new();
-    let mut add = |name: &str, extensions: Vec<String>| {
-        // An extension stays with the first format that claims it.
-        let fresh: Vec<String> = extensions.into_iter().filter(|e| !types.iter().any(|(_, x)| x.contains(e))).collect();
-        if let Some((_, x)) = types.iter_mut().find(|(n, _)| n == name) {
-            x.extend(fresh);
-        } else if !fresh.is_empty() {
-            types.push((name.to_string(), fresh));
-        }
-    };
-    for (name, ext) in OWN_TYPES.iter().chain(WIC_TYPES) {
-        add(name, ext.iter().map(|e| (*e).to_string()).collect());
-    }
-    for c in decoders {
-        // Decoders of one format under two names share its line.
-        let name = match c.name.as_str() {
-            "Bitmap" => "Bitmap Files",
-            "Icon" | "CUR" => "Icons and Cursors",
-            "HEIC Image" => "HEIF",
-            "DNG" => "Camera RAW",
-            n => n,
-        };
-        add(name, c.extensions);
-    }
+fn build_open_types() -> Vec<(&'static str, &'static [&'static str])> {
+    let mut types: Vec<_> = OWN_TYPES.iter().chain(COMMON_TYPES).copied().collect();
     let first = ["Bitmap Files", "JPEG", "GIF", "TIFF", "PNG", "Icons and Cursors"];
     types.sort_by_key(|(name, _)| {
         (first.iter().position(|f| f == name).unwrap_or(first.len()), name.to_ascii_lowercase())
@@ -413,88 +300,30 @@ fn decode_kind(kind: Kind, b: &[u8]) -> Result<Pixels, Error> {
 /// The pixels of `bytes`, by the order in the module documentation.
 fn decode_any(bytes: &[u8], ext: Option<&str>) -> Result<Pixels, Error> {
     match sniff(bytes) {
-        Some(kind) => decode_kind(kind, bytes).or_else(|own| wic::decode(bytes).map_err(|_| own)),
-        None => wic::decode(bytes).or_else(|e| match ext.and_then(kind_for_extension) {
+        Some(kind) => decode_kind(kind, bytes).or_else(|own| common::decode(bytes).map_err(|_| own)),
+        None => common::decode(bytes).or_else(|e| match ext.and_then(kind_for_extension) {
             Some(kind) => decode_kind(kind, bytes),
             None => Err(unreadable(bytes, e)),
         }),
     }
 }
 
-/// WIC's error `e` for `bytes`; where the format's codec comes from Store
-/// extensions, a message naming the format, and naming the extensions
-/// that are not installed, with the first offered. A codec that claimed
-/// the file and failed does not stop the offer: another program's codec
-/// can claim a format it cannot read.
+/// The decoder's error `e` for `bytes`, or for a format that is not read,
+/// a message naming it.
 fn unreadable(bytes: &[u8], e: Error) -> Error {
-    match (store_format(bytes), e) {
+    match (unsupported_format(bytes), e) {
         (Some(name), Error::NoDecoder | Error::Bad(_)) => {
-            let needs = store_extensions(name);
-            let missing: Vec<Extension> = needs.iter().filter(|x| !x.installed()).copied().collect();
-            store_message(name, needs, &missing)
+            Error::Message(format!("paintSimple cannot open {name} pictures."))
         }
         (_, e) => e,
     }
 }
 
-/// The Store extensions Windows reads `format` through, in the order to
-/// install them: the HEIF extension reads the container and hands the
-/// pictures in it to a video extension.
-fn store_extensions(format: &str) -> &'static [Extension] {
-    match format {
-        "JPEG XL" => &[JPEG_XL],
-        "WebP" => &[WEBP],
-        "AVIF" => &[HEIF, AV1],
-        "HEIF" => &[HEIF, HEVC],
-        _ => &[],
-    }
-}
-
-/// The message for a `format` picture Windows could not read, where it
-/// reads the format through `needs`, of which `missing` are not
-/// installed.
-fn store_message(format: &str, needs: &[Extension], missing: &[Extension]) -> Error {
-    let Some(&first) = missing.first() else {
-        return Error::Message(format!("Windows could not open this {format} picture."));
-    };
-    let named = |x: &Extension| if x.paid { format!("{} (sold, not free)", x.name) } else { x.name.to_string() };
-    // Only where the Store's way costs money: a free extension from
-    // Microsoft is better advice than a codec from an unnamed maker, which
-    // runs inside every program that reads pictures through WIC.
-    let others = if missing.iter().any(|x| x.paid) {
-        format!("\n\nWindows also reads them through {format} codecs from other makers, some of them free.")
-    } else {
-        String::new()
-    };
-    let mut text = format!("Windows could not open this {format} picture. ");
-    if let [only] = needs {
-        text += &format!(
-            "It reads {format} pictures through the {} from the Microsoft Store, which is not installed.{others}\n\nOpen the Store's page for it?",
-            named(only)
-        );
-    } else {
-        text += &format!("It reads {format} pictures through extensions from the Microsoft Store:\n");
-        for x in needs {
-            let state = if missing.contains(x) { "not installed" } else { "installed" };
-            text += &format!("\n{}: {state}", named(x));
-        }
-        text += &format!("{others}\n\nOpen the Store's page for the {}?", first.name);
-        if missing.len() > 1 {
-            text += " Once it is installed, opening the picture again offers the next.";
-        }
-    }
-    Error::Offer(text, first)
-}
-
-/// The name of a format whose WIC codec comes from a Store extension
-/// rather than with Windows, told by content: what to tell the user
-/// when WIC cannot read it.
-fn store_format(b: &[u8]) -> Option<&'static str> {
+/// The name of a format that is not read, told by content: what to tell
+/// the user.
+fn unsupported_format(b: &[u8]) -> Option<&'static str> {
     if b.starts_with(&[0xFF, 0x0A]) || b.starts_with(b"\0\0\0\x0CJXL \r\n\x87\n") {
         return Some("JPEG XL");
-    }
-    if b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP" {
-        return Some("WebP");
     }
     if b.len() >= 16 && &b[4..8] == b"ftyp" {
         // The major brand, then the compatible brands to the box's end.

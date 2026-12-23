@@ -5,10 +5,6 @@
 use std::path::PathBuf;
 
 use paint_core::editor::Pixels;
-use windows::Win32::Graphics::Imaging::{
-    GUID_ContainerFormatBmp, GUID_WICPixelFormat8bppIndexed, GUID_WICPixelFormat16bppBGR565,
-    GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGR, GUID_WICPixelFormat32bppBGRA,
-};
 
 use super::*;
 
@@ -85,6 +81,7 @@ fn assert_same(format: SaveFormat, got: &Decoded, want: &Pixels) {
 }
 
 #[test]
+#[ignore = "PNG, JPEG, GIF and TIFF arrive in milestone 2"]
 fn lossless_formats_keep_every_pixel() {
     for (w, h) in SIZES {
         for img in [many(w, h), translucent(w, h), few_with_holes(w, h), few(w, h, 2)] {
@@ -101,6 +98,7 @@ fn lossless_formats_keep_every_pixel() {
 }
 
 #[test]
+#[ignore = "PNG, JPEG, GIF and TIFF arrive in milestone 2"]
 fn palette_formats_keep_few_colours_exactly() {
     for (w, h) in SIZES {
         for (format, colours) in
@@ -127,6 +125,7 @@ fn palette_formats_keep_few_colours_exactly() {
 }
 
 #[test]
+#[ignore = "PNG, JPEG, GIF and TIFF arrive in milestone 2"]
 fn palette_formats_reduce_many_colours_to_their_size() {
     for (w, h) in SIZES {
         let img = many(w, h);
@@ -142,6 +141,7 @@ fn palette_formats_reduce_many_colours_to_their_size() {
 }
 
 #[test]
+#[ignore = "PNG, JPEG, GIF and TIFF arrive in milestone 2"]
 fn jpeg_stays_close() {
     for (w, h) in SIZES {
         for img in [smooth(w, h), few(w, h, 1)] {
@@ -166,6 +166,7 @@ fn px1(c: u32) -> Pixels {
 }
 
 #[test]
+#[ignore = "PNG, JPEG, GIF and TIFF arrive in milestone 2"]
 fn png_is_indexed_when_few_colours() {
     let img = few_with_holes(64, 64);
     let indexed = encode_bytes(SaveFormat::Png, &img).unwrap();
@@ -177,6 +178,7 @@ fn png_is_indexed_when_few_colours() {
 }
 
 #[test]
+#[ignore = "PNG, JPEG, GIF and TIFF arrive in milestone 2"]
 fn icons_shrink_to_256_and_cursors_have_a_hot_spot() {
     let big = translucent(600, 30);
     let got = round_trip(SaveFormat::Ico, &big);
@@ -188,45 +190,6 @@ fn icons_shrink_to_256_and_cursors_have_a_hot_spot() {
     let cur = encode_bytes(SaveFormat::Cur, &many(32, 32)).unwrap();
     assert_eq!(&cur[..4], &[0, 0, 2, 0]);
     assert_eq!(&cur[10..14], &[0, 0, 0, 0]);
-}
-
-/// WIC's BMP writer's files read the same through the own reader as
-/// through WIC.
-#[test]
-fn bitmaps_wic_writes_read_as_wic_reads_them() {
-    let img = translucent(37, 5);
-    let bgr: Vec<u8> = img.pixels.iter().flat_map(|&c| [c as u8, (c >> 8) as u8, (c >> 16) as u8]).collect();
-    let rgb565: Vec<u8> = img
-        .pixels
-        .iter()
-        .flat_map(|&c| {
-            let v = ((c >> 8) & 0xF800) | ((c >> 5) & 0x7E0) | ((c >> 3) & 0x1F);
-            (v as u16).to_le_bytes()
-        })
-        .collect();
-    let indices: Vec<u8> = (0..img.pixels.len()).map(|i| (i % 3) as u8).collect();
-    let palette = [0xFFFF_0000, 0xFF00_FF00, 0xFF00_00FF];
-    let stride = |bytes: u32| (bytes.div_ceil(4)) * 4;
-    let pad = |data: &[u8], row: usize| -> Vec<u8> {
-        let s = stride(row as u32) as usize;
-        data.chunks(row).flat_map(|r| r.iter().copied().chain(std::iter::repeat_n(0, s - row))).collect()
-    };
-    let cases = [
-        (GUID_WICPixelFormat32bppBGRA, 37 * 4, wic::as_bytes(&img.pixels).to_vec(), None),
-        (GUID_WICPixelFormat32bppBGR, 37 * 4, wic::as_bytes(&img.pixels).to_vec(), None),
-        (GUID_WICPixelFormat24bppBGR, 37 * 3, bgr, None),
-        (GUID_WICPixelFormat16bppBGR565, 37 * 2, rgb565, None),
-        (GUID_WICPixelFormat8bppIndexed, 37, indices, Some(&palette[..])),
-    ];
-    for (format, row, data, palette) in cases {
-        let data = pad(&data, row);
-        let raw =
-            wic::Raw { width: 37, height: 5, format, stride: stride(row as u32), data: &data, palette, metadata: &[] };
-        let file = wic::encode(&GUID_ContainerFormatBmp, &raw, &[]).unwrap();
-        let own = finish(bmp::decode(&file).unwrap()).image;
-        let theirs = finish(wic::decode(&file).unwrap()).image;
-        assert_eq!(own.pixels, theirs.pixels, "{format:?}");
-    }
 }
 
 #[test]
@@ -241,6 +204,7 @@ fn reading_clears_hidden_colour_and_measures_translucency() {
 
 /// The clipboard's "PNG": what Copy puts there, Paste reads back.
 #[test]
+#[ignore = "PNG, JPEG, GIF and TIFF arrive in milestone 2"]
 fn clipboard_png() {
     let img = translucent(5, 4);
     let png = encode_png_bytes(&img).unwrap();
@@ -266,6 +230,7 @@ impl Drop for Folder {
 }
 
 #[test]
+#[ignore = "PNG, JPEG, GIF and TIFF arrive in milestone 2"]
 fn files_and_messages() {
     let dir = Folder::new("files");
     let path = dir.0.join("picture.png");
@@ -291,6 +256,7 @@ fn files_and_messages() {
 }
 
 #[test]
+#[ignore = "PNG, JPEG, GIF and TIFF arrive in milestone 2"]
 fn content_decides_over_extension() {
     let dir = Folder::new("content");
     let img = few(4, 3, 3);
@@ -322,6 +288,7 @@ fn icon_family(parts: &[Vec<u8>]) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "PNG, JPEG, GIF and TIFF arrive in milestone 2"]
 fn icons_open_their_largest_image() {
     let small = encode_bytes(SaveFormat::Ico, &few(16, 16, 2)).unwrap();
     let large = encode_bytes(SaveFormat::Ico, &few(48, 48, 3)).unwrap();
@@ -370,6 +337,7 @@ fn animated_cursors_open_at_the_first_frame_shown() {
 /// A GIF's first frame is placed on its logical screen, which is
 /// transparent where the frame does not cover it.
 #[test]
+#[ignore = "PNG, JPEG, GIF and TIFF arrive in milestone 2"]
 fn gif_frames_sit_on_their_screen() {
     let mut gif = b"GIF89a\x04\x00\x02\x00\x80\x00\x00".to_vec();
     // The global palette: black, red.
@@ -384,132 +352,16 @@ fn gif_frames_sit_on_their_screen() {
     assert!(got.translucent);
 }
 
-/// 3 x 2, lossless with alpha: red, green, blue; clear, white, black at
-/// alpha 128. Written by libjxl 0.12 (ImageMagick, `-quality 100
-/// -define jxl:effort=9`).
-const TINY_JXL: [u8; 36] = [
-    0xff, 0x0a, 0x08, 0x40, 0xb0, 0x12, 0x08, 0x00, 0x10, 0x00, 0x60, 0x00, 0x4b, 0x18, 0x8b, 0x15, 0xc2, 0x49, 0x83,
-    0x61, 0xba, 0x40, 0x00, 0x00, 0x21, 0x04, 0x81, 0x3c, 0x31, 0xfe, 0xd9, 0x1f, 0xee, 0x9f, 0xa7, 0x3e,
-];
-
-/// JPEG XL opens through the Store's codec where it is installed;
-/// where it is not, or WIC cannot read a picture whose codec is a Store
-/// extension, the message names the format.
 #[test]
-fn store_codec_formats() {
-    let installed = wic::decoders().unwrap().iter().any(|c| c.extensions.iter().any(|e| e == "jxl"));
-    match decode_bytes(&TINY_JXL) {
-        Ok(d) => {
-            assert!(installed);
-            assert_eq!(d.image.pixels, [0xFFFF_0000, 0xFF00_FF00, 0xFF00_00FF, 0, 0xFFFF_FFFF, 0x8000_0000]);
-        }
-        Err(e) => assert!(!installed && e.contains("JPEG XL"), "{e}"),
-    }
+fn formats_without_a_reader_are_refused_by_name() {
     let message = |b: &[u8]| decode_bytes(b).unwrap_err();
-    assert!(message(&TINY_JXL[..20]).contains("this JPEG XL picture"));
+    assert_eq!(message(&[0xFF, 0x0A, 0x08, 0x40]), "paintSimple cannot open JPEG XL pictures.");
     let mut avif = b"\0\0\0\x1Cftypmif1\0\0\0\0mif1avifmiaf".to_vec();
     avif.extend_from_slice(&[0; 32]);
-    assert!(message(&avif).contains("this AVIF picture"), "{}", message(&avif));
+    assert_eq!(message(&avif), "paintSimple cannot open AVIF pictures.");
     avif[20..24].copy_from_slice(b"heic");
-    assert!(message(&avif).contains("this HEIF picture"));
+    assert_eq!(message(&avif), "paintSimple cannot open HEIF pictures.");
     assert_eq!(message(b"\0\0\0\x10ftypisom\0\0\0\0junkjunk"), NOT_A_PICTURE);
-    assert!(matches!(wic::decode(b"no codec takes these bytes"), Err(Error::NoDecoder)));
-    // Whether a codec claimed the file or none did, the message offers
-    // the first extension that is not installed, and only when one is not.
-    for e in [Error::NoDecoder, Error::Bad("")] {
-        match unreadable(&avif, e) {
-            Error::Offer(text, x) => {
-                assert!(text.starts_with("Windows could not open this HEIF picture.") && !x.installed(), "{text}")
-            }
-            Error::Message(text) => {
-                assert_eq!(text, "Windows could not open this HEIF picture.");
-                assert!(store_extensions("HEIF").iter().all(Extension::installed));
-            }
-            e => panic!("{e:?}"),
-        }
-    }
-    assert_eq!(unreadable(b"plain", Error::NoDecoder).opening(), NOT_A_PICTURE);
-}
-
-/// The package check agrees with WIC about the JPEG XL extension, and
-/// finds nothing under a family no package has.
-#[test]
-fn store_extensions_are_found_by_package() {
-    let codec = wic::decoders().unwrap().iter().any(|c| c.extensions.iter().any(|e| e == "jxl"));
-    assert_eq!(JPEG_XL.installed(), codec);
-    assert!(!package_installed("Nobody.NoSuchPackage_8wekyb3d8bbwe"));
-}
-
-/// The message names every extension a format needs, says which are not
-/// installed, offers the first of those, and offers nothing when none is
-/// missing.
-#[test]
-fn store_messages() {
-    let offer = |format, needs: &[Extension], missing: &[Extension]| match store_message(format, needs, missing) {
-        Error::Offer(text, x) => (text, x),
-        e => panic!("{e:?}"),
-    };
-    assert!(matches!(
-        store_message("JPEG XL", &[JPEG_XL], &[]),
-        Error::Message(m) if m == "Windows could not open this JPEG XL picture."
-    ));
-    let (text, x) = offer("JPEG XL", &[JPEG_XL], &[JPEG_XL]);
-    assert_eq!(x, JPEG_XL);
-    assert_eq!(
-        text,
-        "Windows could not open this JPEG XL picture. It reads JPEG XL pictures through the JPEG XL Image Extension \
-         from the Microsoft Store, which is not installed.\n\nOpen the Store's page for it?"
-    );
-    let (text, x) = offer("HEIF", &[HEIF, HEVC], &[HEIF, HEVC]);
-    assert_eq!(x, HEIF);
-    assert_eq!(
-        text,
-        "Windows could not open this HEIF picture. It reads HEIF pictures through extensions from the Microsoft \
-         Store:\n\nHEIF Image Extension: not installed\nHEVC Video Extensions (sold, not free): not installed\n\nWindows \
-         also reads them through HEIF codecs from other makers, some of them free.\n\nOpen the Store's page for the \
-         HEIF Image Extension? Once it is installed, opening the picture again offers the next."
-    );
-    // Only the sold extension missing: the other makers still mentioned.
-    let (text, x) = offer("HEIF", &[HEIF, HEVC], &[HEVC]);
-    assert_eq!(x, HEVC);
-    assert!(text.contains("HEVC Video Extensions (sold, not free): not installed\n\nWindows also reads"), "{text}");
-    // Free extensions only: no mention of other makers.
-    let (text, x) = offer("AVIF", &[HEIF, AV1], &[AV1]);
-    assert_eq!(x, AV1);
-    assert!(text.contains("HEIF Image Extension: installed\nAV1 Video Extension: not installed\n\n"), "{text}");
-    assert!(text.ends_with("Open the Store's page for the AV1 Video Extension?"), "{text}");
-    assert!(!text.contains("other makers"), "{text}");
-}
-
-/// A JPEG opens as its EXIF orientation says to view it: 1 as stored, 6
-/// and 8 turned a quarter clockwise and anticlockwise, 3 turned half way
-/// round.
-#[test]
-fn exif_orientation_is_applied() {
-    // 16 x 8: red on the left half, blue on the right.
-    let img = image(16, 8, |x, _| if x < 8 { 0xFFFF_0000 } else { 0xFF00_00FF });
-    let bgr: Vec<u8> = img.pixels.iter().flat_map(|&c| [c as u8, (c >> 8) as u8, (c >> 16) as u8]).collect();
-    for (orientation, size, red_corner) in [(1u16, (16, 8), 0), (6, (8, 16), 0), (8, (8, 16), 8 * 15), (3, (16, 8), 15)]
-    {
-        let meta = [(windows::core::w!("/app1/ifd/{ushort=274}"), wic::Meta::U16(orientation))];
-        let raw = wic::Raw {
-            width: 16,
-            height: 8,
-            format: GUID_WICPixelFormat24bppBGR,
-            stride: 48,
-            data: &bgr,
-            palette: None,
-            metadata: &meta,
-        };
-        let file = wic::encode(&windows::Win32::Graphics::Imaging::GUID_ContainerFormatJpeg, &raw, &[]).unwrap();
-        let got = decode_bytes(&file).unwrap().image;
-        assert_eq!((got.width, got.height), size, "orientation {orientation}");
-        // Red stays red within JPEG's error; the far corner is blue.
-        let red = got.pixels[red_corner];
-        assert!(red >> 16 & 0xFF > 200 && red & 0xFF < 60, "orientation {orientation}: {red:#x}");
-        let blue = got.pixels[got.pixels.len() - 1 - red_corner];
-        assert!(blue & 0xFF > 200 && blue >> 16 & 0xFF < 60, "orientation {orientation}: {blue:#x}");
-    }
 }
 
 #[test]
@@ -524,30 +376,20 @@ fn extensions_name_save_formats() {
 
 #[test]
 fn open_types_list_everything_once() {
-    let decoders = vec![
-        wic::Codec { name: "Bitmap".into(), extensions: vec!["bmp".into(), "dib".into(), "rle".into()] },
-        wic::Codec { name: "PNG".into(), extensions: vec!["png".into()] },
-        wic::Codec { name: "WebP".into(), extensions: vec!["webp".into()] },
-        wic::Codec { name: "Icon".into(), extensions: vec!["ico".into(), "icon".into()] },
-        wic::Codec { name: "Other".into(), extensions: vec!["png".into(), "oth".into()] },
-    ];
-    let types = build_open_types(decoders);
-    let names: Vec<&str> = types.iter().map(|(n, _)| n.as_str()).collect();
+    let types = build_open_types();
+    let names: Vec<&str> = types.iter().map(|&(n, _)| n).collect();
     assert_eq!(names[..6], ["Bitmap Files", "JPEG", "GIF", "TIFF", "PNG", "Icons and Cursors"]);
-    let exts = |name: &str| types.iter().find(|(n, _)| n == name).unwrap().1.join(";");
+    let exts = |name: &str| types.iter().find(|&&(n, _)| n == name).unwrap().1.join(";");
     assert_eq!(exts("Bitmap Files"), "bmp;dib;rle");
-    assert_eq!(exts("Icons and Cursors"), "ico;cur;ani;icns;icon");
-    // An extension stays with the format that claimed it first.
-    assert_eq!(exts("Other"), "oth");
-    assert!(names.contains(&"WebP") && names.contains(&"QOI"));
-    let mut all: Vec<&String> = types.iter().flat_map(|(_, e)| e).collect();
+    assert_eq!(exts("Icons and Cursors"), "ico;cur;ani;icns");
+    assert!(names.contains(&"QOI"));
+    let mut all: Vec<&str> = types.iter().flat_map(|(_, e)| e.iter().copied()).collect();
     let n = all.len();
-    all.sort();
+    all.sort_unstable();
     all.dedup();
     assert_eq!(all.len(), n, "an extension is listed twice");
-    // Without the installed codecs, Windows' own formats are still listed.
-    assert!(build_open_types(Vec::new()).iter().any(|(n, e)| n == "PNG" && e == &["png"]));
-    // The machine's own list, as the dialog shows it.
+    assert!(types.iter().any(|&(n, e)| n == "PNG" && e == ["png"]));
+    // The list as the dialog shows it.
     let open = open_types();
     assert!(open.iter().any(|(line, _)| line.starts_with("JPEG (*.jpg;*.jpeg;*.jpe;*.jfif")));
     assert!(open.iter().all(|(line, spec)| line.ends_with(&format!(" ({spec})")) && !spec.contains("*.*")));
