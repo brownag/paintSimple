@@ -7,13 +7,14 @@
 //!
 //! Each running program has an id, its process id and start time, and up to
 //! three files: `<id>.png`, the picture; `<id>.txt`, the file it came from
-//! and whether it was transparent; `<id>.lock`, held open without sharing
-//! and deleted on close for as long as the program runs. Windows closes a
-//! process's handles however it ends, so a picture whose lock nobody holds
-//! belongs to no running program; after a power cut the lock file is still
-//! there, but opening it succeeds. A program offering a picture holds that
-//! picture's lock meanwhile, so two programs started together do not both
-//! offer it.
+//! and whether it was transparent; `<id>.lock`, locked for as long as the
+//! program runs and removed when let go ([`take_lock`]): on Windows it is
+//! held open without sharing and deleted on close, on Unix it is under an
+//! advisory lock. Both systems release a process's files however it ends, so
+//! a picture whose lock nobody holds belongs to no running program; after a
+//! crash on Unix, or a power cut, the lock file is still there, but taking it
+//! succeeds. A program offering a picture holds that picture's lock
+//! meanwhile, so two programs started together do not both offer it.
 //!
 //! Writing, checked on the one-second timer: once the history has been
 //! still for [`QUIET`], or at the latest [`LONGEST`] after the first
@@ -22,18 +23,14 @@
 //! stroke waits for neither).
 
 use std::fs::{File, OpenOptions};
-use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
-use paint_core::NodeId;
-use paint_core::editor::Pixels;
-use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
-use windows::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE};
-
 use crate::codec::{self, SaveFormat};
 use crate::settings::write_atomic;
+use paint_core::NodeId;
+use paint_core::editor::Pixels;
 
 /// How long the history must stay still before a copy is written.
 pub const QUIET: Duration = Duration::from_secs(2);
@@ -163,23 +160,72 @@ fn file(dir: &Path, id: &str, ext: &str) -> PathBuf {
     dir.join(format!("{id}.{ext}"))
 }
 
+/// A program's lock, held until it is dropped, which removes its file.
+#[cfg(windows)]
+pub type Lock = File;
+
 /// Opens or creates `<id>.lock` without sharing, deleted when closed; fails
-/// while another handle holds it.
-pub fn take_lock(dir: &Path, id: &str) -> std::io::Result<File> {
+/// at once while another handle holds it.
+#[cfg(windows)]
+pub fn take_lock(dir: &Path, id: &str) -> std::io::Result<Lock> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // GENERIC_READ | GENERIC_WRITE | DELETE, share mode 0 (none) and
+    // FILE_FLAG_DELETE_ON_CLOSE.
     OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .access_mode(GENERIC_READ.0 | GENERIC_WRITE.0 | DELETE.0)
+        .access_mode(0x8000_0000 | 0x4000_0000 | 0x0001_0000)
         .share_mode(0)
-        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
+        .custom_flags(0x0400_0000)
         .open(file(dir, id, "lock"))
+}
+
+/// A program's lock, held until it is dropped, which removes its file.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct Lock {
+    /// Closing it releases the lock, after `drop` has removed the file.
+    _file: File,
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Opens or creates `<id>.lock` and locks it; fails at once while another
+/// holds it.
+///
+/// A holder removes the file before letting the lock go, so the file locked
+/// here may no longer be the one the path names: then start over. Once it
+/// is, only this holder can remove it, so no second one can lock what the
+/// path names. A person or another program deleting a held lock file would
+/// let a second holder in: Unix cannot forbid that.
+#[cfg(unix)]
+pub fn take_lock(dir: &Path, id: &str) -> std::io::Result<Lock> {
+    use std::os::unix::fs::MetadataExt;
+    let path = file(dir, id, "lock");
+    loop {
+        let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
+        f.try_lock()?;
+        let held = f.metadata()?;
+        match std::fs::metadata(&path) {
+            Ok(m) if (m.dev(), m.ino()) == (held.dev(), held.ino()) => return Ok(Lock { _file: f, path }),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Writes a copy of `image` and `meta` for program `id`, the PNG through a
 /// temporary file renamed into place; creates `lock` (the program's lock)
-/// first if it is `None`. Runs on a worker with COM.
+/// first if it is `None`. Runs on a worker.
 ///
 /// The lock comes back whether the write succeeded or not: a failed write
 /// leaves the earlier copy on disk, and were the lock let go with it, the
@@ -191,8 +237,8 @@ pub fn write(
     id: &str,
     image: &Pixels,
     meta: &Meta,
-    lock: Option<File>,
-) -> (Option<File>, Result<(), String>) {
+    lock: Option<Lock>,
+) -> (Option<Lock>, Result<(), String>) {
     if let Err(e) = std::fs::create_dir_all(dir) {
         return (lock, Err(e.to_string()));
     }
@@ -243,7 +289,7 @@ pub struct Orphan {
     pub dir: PathBuf,
     pub id: String,
     pub meta: Meta,
-    lock: File,
+    lock: Lock,
 }
 
 impl Orphan {
@@ -442,6 +488,39 @@ mod tests {
         assert_eq!(scan(&dir, "r9-9").map(|o| o.id), None, "the running program's copy is no orphan");
         drop(lock);
         assert_eq!(scan(&dir, "r9-9").map(|o| o.id), Some("r6-6".to_string()), "once let go, it is");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Takers racing on one lock, its file removed each time it is let go:
+    /// never two holders, and a refusal does not wait.
+    #[test]
+    fn one_lock_holder_at_a_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = scratch("race");
+        let (holders, taken) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..2000 {
+                        match take_lock(&dir, "r7-7") {
+                            Ok(lock) => {
+                                assert_eq!(holders.fetch_add(1, Ordering::SeqCst), 0, "two hold the lock");
+                                std::thread::yield_now();
+                                holders.fetch_sub(1, Ordering::SeqCst);
+                                taken.fetch_add(1, Ordering::SeqCst);
+                                drop(lock);
+                            }
+                            Err(e) => {
+                                #[cfg(unix)]
+                                assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "{e}");
+                                let _ = e;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        assert!(taken.load(Ordering::SeqCst) > 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
