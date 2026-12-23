@@ -14,6 +14,8 @@ mod codec;
 mod commands;
 mod cursor;
 mod draw;
+mod filedialog;
+mod files;
 mod fonts;
 mod frame;
 mod jobs;

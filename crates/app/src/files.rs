@@ -1,9 +1,9 @@
 //! The File menu's flows and the rest that touches files: New, Open,
-//! Save, Save As, the recent files, Edit > Copy To and Paste From,
-//! Colors > Get and Save Colors, files dropped on the window, the file
-//! named on the command line, the title bar's document name, the settings
-//! kept between runs and crash recovery. Decoding and encoding are
-//! `codec`'s, run on workers (`jobs`).
+//! Save, Save As, the recent files, the file named on the command line,
+//! the title bar's document name, the settings kept between runs and crash
+//! recovery. Decoding and encoding are `codec`'s, run on workers (`jobs`).
+//! Edit > Copy To and Paste From, Colors > Get and Save Colors and files
+//! dropped on the window are still to come (milestone 5).
 //!
 //! While a file is being read or written the program is busy: the status
 //! bar says what it is doing, the canvas takes no input and the commands
@@ -17,55 +17,158 @@
 //! (Yes, No, Cancel; Paint's wording, its file's name as the title shows
 //! it); Yes saves and goes on only once the save succeeded.
 //!
-//! With `--unattended`, no message box or file dialog shows, so tests and
-//! measurements run on the owner's screen without waiting on anyone: each
-//! message box is logged to `messages.log` in the `--data-dir` folder and
-//! answered from a queue, with No (or OK, where there is no No) when it is
-//! empty, so a close discards unsaved changes; file dialogs take their
-//! paths from another queue, and are cancelled when it is empty. The main
-//! window then takes `WM_COPYDATA` commands that fill the queues and run
-//! menu commands (`test_command`).
+//! With `--unattended`, no message box or file window shows, so tests run
+//! without waiting on anyone: each message box is logged to `messages.log`
+//! in the `--data-dir` folder and answered from a queue, with No (or OK,
+//! where there is no No) when it is empty, so a close discards unsaved
+//! changes; file windows take their paths from another queue, and are
+//! cancelled when it is empty. Lines on standard input then fill the queues
+//! and name menu commands (`test_command`).
+//!
+//! The system's message box and file windows run a loop of their own in
+//! which workers' results and a request to close still arrive, so no borrow
+//! of this file's state is held around them, and a close asked for while
+//! one is up does nothing, as with the Win32 program's modal windows. The
+//! editor, the window and the rest of the program are reached through
+//! [`host`], which tests replace.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use paint_core::Document;
 use paint_core::editor::Pixels;
 use paint_core::palette;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect};
-use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP, ShellExecuteW};
-use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, GetWindowPlacement, IsIconic, PostMessageW, SPI_GETWORKAREA, SW_SHOWMAXIMIZED, SW_SHOWNORMAL,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetTimer, SystemParametersInfoW, WINDOWPLACEMENT, WM_DROPFILES,
-    WPF_RESTORETOMAXIMIZED,
-};
-use windows::core::{HSTRING, w};
 
 use crate::args::Args;
 use crate::codec::{self, Decoded, SaveFormat};
 use crate::commands::Command;
-use crate::dialogs::{self, Answer, Buttons, Icon};
 use crate::filedialog::{self, FileType};
-use crate::jobs::{self, Com};
 use crate::recovery::{self, Action, Orphan, Schedule};
-use crate::settings::{self, Placement, Settings};
+use crate::settings::{self, Parts, Placement, Settings};
 use crate::shared::ThemeId;
-use crate::transfer::Transfer;
-use crate::{clipboard, ui};
+use crate::{jobs, paths, ui};
 
-/// The main window's timer for [`on_timer`]: crash recovery and offers.
-pub const TIMER: usize = 0x7053;
-const TIMER_MS: u32 = 1000;
-/// `COPYDATASTRUCT::dwData` of a test command.
-pub const TEST_COMMAND: usize = 0x7053_5443;
+/// What these flows use of the window and the editor.
+#[cfg(not(test))]
+pub(crate) mod host {
+    pub(crate) use crate::recovery::shut_down;
+    pub(crate) use crate::ui::{
+        document_replaced, editor_do, low_latency, parts, refresh_status, theme, theme_blank, update_title, with_editor,
+    };
+    pub(crate) use crate::window::{message_box, open_file, placement, save_file};
+}
+
+/// The window and the editor as tests have them: an editor of their own, and
+/// system windows that only a test's own stand-in answers.
+#[cfg(test)]
+pub(crate) mod host {
+    use std::cell::{Cell, RefCell};
+    use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+
+    use paint_core::{Document, Editor, Response, View};
+
+    pub(crate) use crate::recovery::remove as shut_down;
+    use crate::settings::Parts;
+    use crate::shared::ThemeId;
+    use crate::window::Placed;
+
+    type MessageBox = Rc<dyn Fn(&str, &[&str]) -> usize>;
+    type OpenFile = Rc<dyn Fn() -> Option<PathBuf>>;
+    type SaveFile = Rc<dyn Fn(&[(String, String)], &Path) -> Option<(PathBuf, Option<usize>)>>;
+
+    thread_local! {
+        static EDITOR: RefCell<(Editor, View)> = RefCell::new((
+            Editor::new(Document::new(8, 8, 0xFFFF_FFFF), Box::new(crate::text::FontText::new())),
+            View::new(8, 8, 4),
+        ));
+        pub(crate) static PLACED: Cell<Placed> = Cell::new(Placed::default());
+        pub(crate) static MESSAGE_BOX: RefCell<Option<MessageBox>> = const { RefCell::new(None) };
+        pub(crate) static OPEN_FILE: RefCell<Option<OpenFile>> = const { RefCell::new(None) };
+        pub(crate) static SAVE_FILE: RefCell<Option<SaveFile>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn with_editor<R>(f: impl FnOnce(&mut Editor, &mut View) -> R) -> Option<R> {
+        EDITOR.with_borrow_mut(|(e, v)| Some(f(e, v)))
+    }
+
+    pub(crate) fn editor_do(f: impl FnOnce(&mut Editor, &mut View) -> Response) {
+        with_editor(f);
+    }
+
+    pub(crate) fn document_replaced() {}
+    pub(crate) fn update_title() {}
+    pub(crate) fn refresh_status() {}
+
+    pub(crate) fn theme() -> ThemeId {
+        ThemeId::ClassicLight
+    }
+
+    pub(crate) fn theme_blank() -> bool {
+        true
+    }
+
+    pub(crate) fn low_latency() -> bool {
+        true
+    }
+
+    pub(crate) fn parts() -> Parts {
+        Parts::default()
+    }
+
+    pub(crate) fn placement() -> Placed {
+        PLACED.get()
+    }
+
+    pub(crate) fn message_box(text: &str, buttons: &[&str], _default: usize, _cancel: usize) -> usize {
+        let show = MESSAGE_BOX.with_borrow(Clone::clone).expect("a test shows no message box");
+        show(text, buttons)
+    }
+
+    pub(crate) fn open_file(_title: &str, _types: &[(String, String)], _folder: Option<&Path>) -> Option<PathBuf> {
+        let show = OPEN_FILE.with_borrow(Clone::clone).expect("a test shows no file window");
+        show()
+    }
+
+    pub(crate) fn save_file(
+        _title: &str,
+        types: &[(String, String)],
+        path: Option<&Path>,
+    ) -> Option<(PathBuf, Option<usize>)> {
+        let show = SAVE_FILE.with_borrow(Clone::clone).expect("a test shows no file window");
+        show(types, path.expect("a place to start"))
+    }
+}
+
+/// How often [`on_timer`] is to be called: crash recovery and its offers.
+pub const TIMER: Duration = Duration::from_secs(1);
 const APP: &str = "paintSimple";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Buttons {
+    Ok,
+    YesNo,
+    YesNoCancel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    Info,
+    Warning,
+    Error,
+    Question,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Ok,
+    Cancel,
+    Yes,
+    No,
+}
 
 /// The Save As types, in the order the dialog lists them; the first
 /// extension is the one added to a name typed without one.
@@ -108,8 +211,12 @@ struct State {
     busy: Option<String>,
     /// A close was asked for while busy.
     close_pending: bool,
-    /// Where settings live; `None` when neither `Args::data_dir` nor
-    /// `%APPDATA%` gives a folder.
+    /// A system message box or file window is up.
+    modal: bool,
+    /// Ends the program ([`set_closer`]).
+    closer: Option<fn()>,
+    /// Where settings live; `None` when neither `Args::data_dir` nor the
+    /// environment gives a folder.
     settings_dir: Option<PathBuf>,
     recovery_dir: Option<PathBuf>,
     /// As loaded at start-up, with the recent files kept current.
@@ -121,7 +228,7 @@ struct State {
     /// This program's crash-recovery id, schedule and lock.
     recovery_id: String,
     schedule: Schedule,
-    lock: Option<File>,
+    lock: Option<recovery::Lock>,
     /// A copy left by an earlier run, waiting to be offered.
     offer: Option<Orphan>,
     test: Option<Test>,
@@ -148,13 +255,8 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
 /// the command line, starts decoding it, so that runs while the window is
 /// created. Returns the settings for the caller to apply.
 pub fn start(args: &Args) -> Settings {
-    let settings_dir =
-        args.data_dir.clone().or_else(|| std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join(APP)));
-    let recovery_dir = args
-        .data_dir
-        .as_ref()
-        .map(|d| d.join("recovery"))
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join(APP).join("recovery")));
+    let settings_dir = paths::settings_dir(args.data_dir.as_deref());
+    let recovery_dir = paths::recovery_dir(args.data_dir.as_deref());
     let settings = settings_dir.as_deref().map(settings::load).unwrap_or_default();
     let test = args.unattended.then(|| Test {
         answers: VecDeque::new(),
@@ -167,6 +269,8 @@ pub fn start(args: &Args) -> Settings {
         recovered: false,
         busy: None,
         close_pending: false,
+        modal: false,
+        closer: None,
         settings_dir,
         recovery_dir,
         settings: settings.clone(),
@@ -183,45 +287,39 @@ pub fn start(args: &Args) -> Settings {
         let path = std::path::absolute(path).unwrap_or_else(|_| path.clone());
         // The title names the file from the first frame.
         with(|s| s.path = Some(path.clone()));
-        open_path_now(path);
+        open_path_now(path, true);
     }
     settings
 }
 
-/// Where the window opens and whether maximized: the place it had when
-/// the program last closed, if that is still on a monitor.
-pub fn placement() -> Option<Placement> {
-    let p = with(|s| s.settings.window)??;
-    let r = RECT { left: p.x, top: p.y, right: p.x + p.w, bottom: p.y + p.h };
-    // SAFETY: reads the monitor layout; no handles are kept.
-    let on_screen = !unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONULL) }.is_invalid();
-    on_screen.then_some(p)
+/// How [`exit`] ends the program once it may.
+pub fn set_closer(closer: fn()) {
+    with(|s| s.closer = Some(closer));
 }
 
-/// The window exists and has painted: results of jobs can come back to
-/// it, it takes drops from other programs, the timer starts, and a worker looks for a crash-recovery copy
-/// left by an earlier run, offered on the first tick after it is found
-/// while no file operation runs.
-pub fn window_started(main: HWND) {
-    jobs::set_main_window(main);
-    crate::transfer::register(main);
-    // SAFETY: a timer on our own window; it posts WM_TIMER.
-    unsafe { SetTimer(Some(main), TIMER, TIMER_MS, None) };
+/// The window exists: a worker looks for a crash-recovery copy left by an
+/// earlier run, offered on the first tick after it is found while no file
+/// operation runs.
+pub fn window_started() {
     let Some((dir, id)) = with(|s| s.recovery_dir.clone().map(|d| (d, s.recovery_id.clone()))).flatten() else {
         return;
     };
-    jobs::spawn(Com::No, move || recovery::scan(&dir, &id), |found| _ = with(|s| s.offer = found));
+    jobs::spawn(move || recovery::scan(&dir, &id), |found| _ = with(|s| s.offer = found));
 }
 
-/// The timer: writes or removes the crash-recovery copy, and makes a
-/// waiting offer once the program is free.
+/// Every [`TIMER`]: writes or removes the crash-recovery copy, and makes a
+/// waiting offer once the program is free. It can show a message box.
 pub fn on_timer() {
-    if busy() {
+    on_timer_at(Instant::now());
+}
+
+fn on_timer_at(now: Instant) {
+    if busy() || modal() {
         return;
     }
     offer_recovery();
     let Some((unsaved, node, open)) =
-        ui::with_editor(|ed, _| (ed.is_modified(), ed.history().current(), ed.history().is_open()))
+        host::with_editor(|ed, _| (ed.is_modified(), ed.history().current(), ed.history().is_open()))
     else {
         return;
     };
@@ -230,7 +328,7 @@ pub fn on_timer() {
         if s.recovery_dir.is_none() {
             return Action::Nothing;
         }
-        s.schedule.decide(Instant::now(), unsaved, node, open)
+        s.schedule.decide(now, unsaved, node, open)
     }) else {
         return;
     };
@@ -250,7 +348,7 @@ pub fn on_timer() {
 }
 
 fn write_recovery(node: paint_core::NodeId) {
-    let Some((image, transparent)) = ui::with_editor(|ed, _| (snapshot(ed.doc()), ed.is_transparent())) else {
+    let Some((image, transparent)) = host::with_editor(|ed, _| (snapshot(ed.doc()), ed.is_transparent())) else {
         return;
     };
     let Some((dir, id, lock, path, picture)) = with(|s| {
@@ -263,9 +361,8 @@ fn write_recovery(node: paint_core::NodeId) {
     };
     let meta = recovery::Meta { path, transparent };
     jobs::spawn(
-        Com::Yes,
         move || recovery::write(&dir, &id, &image, &meta, lock),
-        move |(lock, r): (Option<File>, Result<(), String>)| {
+        move |(lock, r): (Option<recovery::Lock>, Result<(), String>)| {
             with(|s| {
                 let same = s.schedule.picture == picture;
                 s.schedule.writing = false;
@@ -284,22 +381,20 @@ fn write_recovery(node: paint_core::NodeId) {
 }
 
 /// Offers a copy an earlier run left, unless the program is busy (the
-/// timer tries again).
+/// timer tries again). Only No removes the copy unread: a box that was
+/// closed or could not be shown keeps it for the next start.
 fn offer_recovery() {
-    if busy() {
-        return;
-    }
     let Some(orphan) = with(|s| s.offer.take()).flatten() else { return };
     let text = "paintSimple closed unexpectedly. Recover the picture?";
-    if ask(text, Buttons::YesNo, Icon::Question) != Answer::Yes {
-        orphan.remove();
-        return;
+    match ask(text, Buttons::YesNo, Icon::Question) {
+        Answer::Yes => {}
+        Answer::No => return orphan.remove(),
+        _ => return,
     }
     confirm_discard(move || {
         let png = orphan.png();
         set_busy(Some("Recovering the picture...".to_string()));
         jobs::spawn(
-            Com::Yes,
             move || decode_document(&png),
             move |r| {
                 set_busy(None);
@@ -308,10 +403,14 @@ fn offer_recovery() {
                         let transparent = orphan.meta.transparent;
                         install(doc, transparent, orphan.meta.path.clone(), false);
                         with(|s| s.recovered = true);
+                        orphan.remove();
                     }
+                    // The copy is kept, being the only one: the failure may
+                    // pass (too little memory, a file another program holds).
+                    // It is offered again at the next start, where No removes
+                    // it.
                     Err(e) => error(&format!("The picture could not be recovered.\n\n{e}")),
                 }
-                orphan.remove();
                 after_busy();
             },
         );
@@ -329,7 +428,7 @@ pub fn busy_message() -> Option<String> {
 
 fn set_busy(what: Option<String>) {
     with(|s| s.busy = what);
-    ui::refresh_status();
+    host::refresh_status();
 }
 
 /// Whether a command may run while a file is read or written: those that
@@ -368,7 +467,7 @@ fn after_busy() {
 /// Whether the picture has changes File > Save has not written, as the
 /// save prompts ask it: steps that changed no pixel do not count.
 fn unsaved() -> bool {
-    ui::with_editor(|ed, _| ed.differs_from_saved()).unwrap_or(false) || with(|s| s.recovered).unwrap_or(false)
+    host::with_editor(|ed, _| ed.differs_from_saved()).unwrap_or(false) || with(|s| s.recovered).unwrap_or(false)
 }
 
 /// The document's name as the title and the save prompt show it.
@@ -390,9 +489,22 @@ fn folder() -> Option<PathBuf> {
 
 // ---- Message boxes and dialogs.
 
-/// A message box over the main window, titled with the program's name;
-/// unattended, logged and answered from the queue instead.
-pub fn ask(text: &str, buttons: Buttons, icon: Icon) -> Answer {
+fn modal() -> bool {
+    with(|s| s.modal).unwrap_or(false)
+}
+
+/// Runs `show`, which puts up a system window, with [`modal`] true.
+fn while_modal<R>(show: impl FnOnce() -> R) -> R {
+    let was = with(|s| std::mem::replace(&mut s.modal, true)).unwrap_or(false);
+    let r = show();
+    with(|s| s.modal = was);
+    r
+}
+
+/// The system's message box; unattended, logged and answered from the
+/// queue instead. A Yes/No or Yes/No/Cancel box that is closed or cannot be
+/// shown answers Cancel.
+pub fn ask(text: &str, buttons: Buttons, _icon: Icon) -> Answer {
     let queued = with(|s| {
         s.test.as_mut().map(|t| {
             let answer = t.answers.pop_front().unwrap_or(match buttons {
@@ -408,49 +520,31 @@ pub fn ask(text: &str, buttons: Buttons, icon: Icon) -> Answer {
         })
     })
     .flatten();
-    queued.unwrap_or_else(|| dialogs::message_box(ui::main_window(), APP, text, buttons, icon))
+    queued.unwrap_or_else(|| {
+        // The labels, what each means, and the place returned for a box that
+        // is closed or cannot be shown.
+        let (labels, answers, cancel): (&[&str], &[Answer], usize) = match buttons {
+            Buttons::Ok => (&["OK"], &[Answer::Ok], 0),
+            Buttons::YesNo => (&["Yes", "No"], &[Answer::Yes, Answer::No], 2),
+            Buttons::YesNoCancel => (&["Yes", "No", "Cancel"], &[Answer::Yes, Answer::No, Answer::Cancel], 2),
+        };
+        let pressed = while_modal(|| host::message_box(text, labels, 0, cancel));
+        answers.get(pressed).copied().unwrap_or(Answer::Cancel)
+    })
 }
 
 fn error(text: &str) {
+    // A box that cannot be shown must not lose what went wrong.
+    eprintln!("paintSimple: {text}");
     ask(text, Buttons::Ok, Icon::Error);
 }
 
-/// Says why a file could not be opened; where a Store extension would
-/// open it, offers the extension's page in the Store.
+/// Says why a file could not be opened.
 pub(crate) fn refuse(f: codec::Failure) {
-    let Some(extension) = f.extension else { return error(&f.text) };
-    if ask(&f.text, Buttons::YesNo, Icon::Warning) == Answer::Yes {
-        open_store(extension);
-    }
+    error(&f.text);
 }
 
-/// Opens `extension`'s page in the Store app; unattended, logs the
-/// address with the message boxes instead.
-fn open_store(extension: codec::Extension) {
-    let uri = format!("ms-windows-store://pdp/?ProductId={}", extension.product);
-    let logged = with(|s| {
-        s.test.as_ref().map(|t| {
-            if let Some(log) = &t.log
-                && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log)
-            {
-                let _ = writeln!(f, "{uri}\tOpened");
-            }
-        })
-    })
-    .flatten();
-    if logged.is_some() {
-        return;
-    }
-    // SAFETY: ShellExecuteW reads the two strings, which outlive the call.
-    let r =
-        unsafe { ShellExecuteW(Some(ui::main_window()), w!("open"), &HSTRING::from(uri), None, None, SW_SHOWNORMAL) };
-    // A value above 32 is success.
-    if r.0 as usize <= 32 {
-        error("The Microsoft Store could not be opened.");
-    }
-}
-
-/// Unattended, the next queued path stands for a file dialog's answer.
+/// Unattended, the next queued path stands for a file window's answer.
 fn test_path() -> Option<Option<PathBuf>> {
     with(|s| s.test.as_mut().map(|t| t.paths.pop_front().flatten())).flatten()
 }
@@ -459,7 +553,8 @@ fn open_dialog(title: &str, types: &[FileType]) -> Option<PathBuf> {
     if let Some(p) = test_path() {
         return p;
     }
-    filedialog::open(ui::main_window(), title, types, folder().as_deref())
+    let folder = folder();
+    while_modal(|| filedialog::open(title, types, folder.as_deref()))
 }
 
 fn save_dialog(title: &str, types: &[FileType], index: usize, name: &str) -> Option<(PathBuf, usize)> {
@@ -467,7 +562,8 @@ fn save_dialog(title: &str, types: &[FileType], index: usize, name: &str) -> Opt
         // The type follows the typed extension, as `save_target` decides.
         return p.map(|p| (p, index));
     }
-    filedialog::save(ui::main_window(), title, types, index, name, folder().as_deref())
+    let path = folder().or_else(|| std::env::current_dir().ok()).unwrap_or_default().join(name);
+    while_modal(|| filedialog::save(title, types, index, &path))
 }
 
 /// File > Open's types: every readable picture, then each format, then
@@ -550,6 +646,9 @@ pub fn decide(unsaved: bool, ask: impl FnOnce() -> Answer) -> Proceed {
 /// unsaved or on No, after a successful save on Yes, never on Cancel or
 /// when the save fails or its dialog is cancelled.
 fn confirm_discard(then: impl FnOnce() + 'static) {
+    if busy() || modal() {
+        return;
+    }
     let text = format!("Save changes to {}?", name());
     match decide(unsaved(), || ask(&text, Buttons::YesNoCancel, Icon::Warning)) {
         Proceed::Now => then(),
@@ -568,15 +667,19 @@ fn confirm_discard(then: impl FnOnce() + 'static) {
 pub fn new_document() {
     confirm_discard(|| {
         let (w, h) = with(|s| s.new_size).unwrap_or((683, 384));
-        install(Document::new(w, h, ui::blank_color(ui::theme(), ui::theme_blank())), false, None, true);
+        install(Document::new(w, h, ui::blank_color(host::theme(), host::theme_blank())), false, None, true);
     });
 }
 
 /// Whether the picture came from no file: File > New or the start. A
 /// picture dropped or pasted in from another program has no file either,
 /// which [`Editor::recolor_blank`]'s own test of the pixels tells apart.
+/// Never while busy: a first save has no path yet, and the picture it is
+/// writing must not change colour.
+///
+/// [`Editor::recolor_blank`]: paint_core::Editor::recolor_blank
 pub(crate) fn has_no_file() -> bool {
-    with(|s| s.path.is_none() && !s.recovered).unwrap_or(false)
+    with(|s| s.path.is_none() && !s.recovered && s.busy.is_none()).unwrap_or(false)
 }
 
 /// File > Open: asks to save unsaved changes, then for a file.
@@ -605,17 +708,13 @@ fn open_path(path: PathBuf) {
     if busy() {
         return;
     }
-    open_path_now(path);
+    open_path_now(path, false);
 }
 
-fn open_path_now(path: PathBuf) {
+fn open_path_now(path: PathBuf, from_command_line: bool) {
     set_busy(Some(format!("Opening {}...", display(&path))));
-    // Before the window exists only the file named on the command line
-    // is opened.
-    let start_up = ui::main_window().is_invalid();
     let p = path.clone();
     jobs::spawn(
-        Com::Yes,
         move || decode_document(&p),
         move |r| {
             set_busy(None);
@@ -624,9 +723,9 @@ fn open_path_now(path: PathBuf) {
                 Err(e) => {
                     // The title named the file from the start: untitled
                     // again.
-                    if start_up {
+                    if from_command_line {
                         with(|s| s.path = None);
-                        ui::update_title();
+                        host::update_title();
                     }
                     if !path.exists() {
                         forget_recent(&path);
@@ -663,7 +762,7 @@ fn to_document(d: Decoded) -> Result<(Document, bool), String> {
 /// Makes `doc` the picture: 100%, unscrolled, the title naming `path`;
 /// `remember` adds the file to the recent ones.
 fn install(doc: Document, transparent: bool, path: Option<PathBuf>, remember: bool) {
-    ui::editor_do(|ed, _| ed.replace_document(doc, transparent));
+    host::editor_do(|ed, _| ed.replace_document(doc, transparent));
     let format = path.as_deref().and_then(codec::format_for_path);
     with(|s| {
         s.path = path.clone();
@@ -671,7 +770,7 @@ fn install(doc: Document, transparent: bool, path: Option<PathBuf>, remember: bo
         s.recovered = false;
         s.schedule.picture_replaced();
     });
-    ui::document_replaced();
+    host::document_replaced();
     if remember && let Some(p) = path {
         remember_recent(&p);
     }
@@ -697,7 +796,7 @@ fn save_then(then: Then) -> bool {
     if busy() {
         return false;
     }
-    ui::editor_do(|ed, _| ed.commit_pending());
+    host::editor_do(|ed, _| ed.commit_pending());
     match with(|s| s.path.clone().zip(s.format)).flatten() {
         Some((path, format)) => {
             start_save(path, format, then);
@@ -711,7 +810,7 @@ fn save_as_then(then: Then) -> bool {
     if busy() {
         return false;
     }
-    ui::editor_do(|ed, _| ed.commit_pending());
+    host::editor_do(|ed, _| ed.commit_pending());
     let format = with(|s| s.format).flatten().unwrap_or(SaveFormat::Png);
     let stem = with(|s| s.path.as_ref().and_then(|p| p.file_stem()).map(|n| n.to_string_lossy().into_owned()))
         .flatten()
@@ -719,8 +818,16 @@ fn save_as_then(then: Then) -> bool {
     let Some((path, index)) = save_dialog("Save As", &save_types(), save_index(format), &stem) else {
         return false;
     };
-    let (path, format) = save_target(&path, index);
-    start_save(path, format, then);
+    let (target, format) = save_target(&path, index);
+    // The system asked about replacing the name as typed, not one with an
+    // extension added to it.
+    if target != path && target.exists() {
+        let text = format!("{} already exists. Do you want to replace it?", display(&target));
+        if ask(&text, Buttons::YesNo, Icon::Warning) != Answer::Yes {
+            return false;
+        }
+    }
+    start_save(target, format, then);
     true
 }
 
@@ -731,12 +838,17 @@ fn snapshot(doc: &Document) -> Pixels {
 /// Writes the picture to `path` as `format` on a worker, then reads the
 /// file back where the format may have changed the pixels, so the picture
 /// shows what was saved (jspaint's `update_from_saved_file`); then `then`.
+///
+/// Input is held back while busy. Should the picture have changed all the
+/// same, the file holds the older one: the picture stays unsaved and `then`,
+/// which would replace or close it, does not run.
 fn start_save(path: PathBuf, format: SaveFormat, then: Then) {
-    let Some(image) = ui::with_editor(|ed, _| snapshot(ed.doc())) else { return };
+    let Some((image, node)) = host::with_editor(|ed, _| (snapshot(ed.doc()), ed.history().current())) else {
+        return;
+    };
     set_busy(Some(format!("Saving {}...", display(&path))));
     let p = path.clone();
     jobs::spawn(
-        Com::Yes,
         move || -> Result<Option<Result<Pixels, String>>, String> {
             codec::encode_file(&p, format, &image)?;
             // PNG keeps every pixel as it is.
@@ -747,25 +859,29 @@ fn start_save(path: PathBuf, format: SaveFormat, then: Then) {
             match r {
                 Err(e) => error(&e),
                 Ok(back) => {
-                    match back {
-                        Some(Ok(image)) => {
-                            let step = format!("Save As {}", format_name(format));
-                            ui::editor_do(|ed, _| ed.show_saved(image, &step));
-                        }
-                        Some(Err(e)) => {
-                            error(&format!("The picture was saved, but paintSimple cannot read it back.\n\n{e}"))
-                        }
-                        None => {}
-                    }
-                    ui::with_editor(|ed, _| ed.mark_saved());
+                    let changed = host::with_editor(|ed, _| ed.history().is_open() || ed.history().current() != node)
+                        .unwrap_or(true);
                     with(|s| {
                         s.path = Some(path.clone());
                         s.format = Some(format);
-                        s.recovered = false;
                     });
-                    ui::update_title();
+                    if !changed {
+                        match back {
+                            Some(Ok(image)) => {
+                                let step = format!("Save As {}", format_name(format));
+                                host::editor_do(|ed, _| ed.show_saved(image, &step));
+                            }
+                            Some(Err(e)) => {
+                                error(&format!("The picture was saved, but paintSimple cannot read it back.\n\n{e}"))
+                            }
+                            None => {}
+                        }
+                        host::with_editor(|ed, _| ed.mark_saved());
+                        with(|s| s.recovered = false);
+                    }
+                    host::update_title();
                     remember_recent(&path);
-                    if let Some(then) = then {
+                    if !changed && let Some(then) = then {
                         then();
                     }
                 }
@@ -778,11 +894,14 @@ fn start_save(path: PathBuf, format: SaveFormat, then: Then) {
 // ---- Exit.
 
 /// File > Exit and the close box: asks to save unsaved changes, then
-/// saves the settings, removes the crash-recovery copy and destroys the
-/// main window. Returns false when the window stays: Cancel, or busy (the
-/// close then waits for the file operation), or a Yes whose save has not
-/// finished (the window closes when it succeeds).
+/// saves the settings, removes the crash-recovery copy and calls the closer.
+/// Returns false when the window stays: Cancel, a system window up, or busy
+/// (the close then waits for the file operation), or a Yes whose save has
+/// not finished (the window closes when it succeeds).
 pub fn exit() -> bool {
+    if modal() {
+        return false;
+    }
     if busy() {
         with(|s| s.close_pending = true);
         return false;
@@ -805,13 +924,13 @@ fn close_now() {
     save_settings();
     with(|s| {
         if let Some(dir) = &s.recovery_dir {
-            recovery::shut_down(dir, &s.recovery_id);
+            host::shut_down(dir, &s.recovery_id);
         }
         s.lock = None;
     });
-    let main = ui::main_window();
-    // SAFETY: our own window, on its thread.
-    let _ = unsafe { DestroyWindow(main) };
+    if let Some(closer) = with(|s| s.closer).flatten() {
+        closer();
+    }
 }
 
 // ---- Settings.
@@ -822,21 +941,21 @@ fn close_now() {
 fn current_settings() -> Option<(PathBuf, Settings)> {
     let (dir, placed_by_args) = with(|s| Some((s.settings_dir.clone()?, s.placed_by_args))).flatten()?;
     let mut s = settings::load(&dir);
-    s.theme = ui::theme();
-    s.low_latency = ui::low_latency();
-    s.theme_blank = ui::theme_blank();
-    let parts = ui::parts();
-    s.parts = ui::Parts { fullscreen: false, ..parts };
+    s.theme = host::theme();
+    s.low_latency = host::low_latency();
+    s.theme_blank = host::theme_blank();
+    let parts = host::parts();
+    s.parts = Parts { fullscreen: false, ..parts };
     // From here on the file says where the colour box goes.
     s.color_box_placed = true;
     if !placed_by_args
         && !parts.fullscreen
-        && let Some(p) = window_placement()
+        && let Some(p) = window_placement(s.window)
     {
         s.window = Some(p);
     }
     if let Some((palette, font)) =
-        ui::with_editor(|ed, _| (Settings::palette_to_keep(&ed.palette_colors()), ed.font().clone()))
+        host::with_editor(|ed, _| (Settings::palette_to_keep(&ed.palette_colors()), ed.font().clone()))
     {
         s.palette = palette;
         s.font = font;
@@ -850,27 +969,13 @@ fn save_settings() {
     }
 }
 
-/// The main window's normal rectangle in screen coordinates, and whether
-/// it is maximized (or was, before being minimized).
-fn window_placement() -> Option<Placement> {
-    let main = ui::main_window();
-    let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-    // SAFETY: `wp` is a local with its length set.
-    unsafe { GetWindowPlacement(main, &mut wp) }.ok()?;
-    // rcNormalPosition is in workspace coordinates: relative to the
-    // primary monitor's work area, which differs from the screen's origin
-    // when the taskbar is at the top or left.
-    let mut work = RECT::default();
-    // SAFETY: SPI_GETWORKAREA writes one RECT into `work`.
-    let _ = unsafe {
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, Some((&raw mut work).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))
-    };
-    let r = wp.rcNormalPosition;
-    // SAFETY: our own window.
-    let minimized = unsafe { IsIconic(main) }.as_bool();
-    let maximized =
-        if minimized { wp.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0 } else { wp.showCmd == SW_SHOWMAXIMIZED.0 as u32 };
-    Some(Placement { x: r.left + work.left, y: r.top + work.top, w: r.right - r.left, h: r.bottom - r.top, maximized })
+/// The window's unmaximized rectangle and whether it is maximized. Where
+/// the system does not tell the position (Wayland), `old`'s is kept.
+fn window_placement(old: Option<Placement>) -> Option<Placement> {
+    let p = host::placement();
+    let (w, h) = p.size;
+    let (x, y) = p.position.or(old.map(|o| (o.x, o.y))).unwrap_or((0, 0));
+    (w > 0 && h > 0).then_some(Placement { x, y, w, h, maximized: p.maximized })
 }
 
 /// Puts `path` first among the recent files, in the settings file too
@@ -892,7 +997,6 @@ fn update_recent(change: impl FnOnce(&mut Vec<PathBuf>)) {
     change(&mut s.recent);
     with(|st| st.settings.recent = s.recent.clone());
     jobs::spawn(
-        Com::No,
         move || {
             let _ = settings::save(&dir, &s);
         },
@@ -900,49 +1004,7 @@ fn update_recent(change: impl FnOnce(&mut Vec<PathBuf>)) {
     );
 }
 
-// ---- Edit > Copy To and Paste From.
-
-/// Edit > Copy To: the selection to a file.
-pub fn copy_to() {
-    if busy() {
-        return;
-    }
-    let Some(image) = ui::with_editor(|ed, _| ed.copy_selection()).flatten() else { return };
-    let Some((path, index)) = save_dialog("Copy To", &save_types(), 1, "selection") else { return };
-    let (path, format) = save_target(&path, index);
-    jobs::spawn(
-        Com::Yes,
-        move || codec::encode_file(&path, format, &image),
-        |r| {
-            if let Err(e) = r {
-                error(&e);
-            }
-        },
-    );
-}
-
-/// Edit > Paste From: a file pasted as a selection.
-pub fn paste_from() {
-    if busy() {
-        return;
-    }
-    let Some(path) = open_dialog("Paste From", &image_types()) else { return };
-    set_busy(Some(format!("Opening {}...", display(&path))));
-    jobs::spawn(
-        Com::Yes,
-        move || codec::decode_file(&path),
-        |r| {
-            set_busy(None);
-            match r {
-                Ok(d) => clipboard::paste_pixels(d.image),
-                Err(e) => refuse(e),
-            }
-            after_busy();
-        },
-    );
-}
-
-// ---- Colors > Get Colors and Save Colors.
+// ---- Colour files' types.
 
 fn palette_types() -> Vec<FileType> {
     PALETTE_TYPES.iter().map(|&(_, n, p)| (n.to_string(), p.to_string())).collect()
@@ -970,205 +1032,23 @@ fn palette_format(path: &Path, type_index: usize) -> palette::Format {
     std::iter::once(&chosen).chain(&PALETTE_TYPES).find(|t| extensions(t.2).any(|e| e == ext)).unwrap_or(&chosen).0
 }
 
-fn read_palette(path: &Path) -> Result<Vec<u32>, String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    palette::parse(&bytes, &path.extension().unwrap_or_default().to_string_lossy())
-}
-
-/// Colors > Get Colors: a palette file replaces the colour box.
-pub fn get_colors() {
-    if busy() {
-        return;
-    }
-    if let Some(path) = open_dialog("Get Colors", &palette_open_types()) {
-        load_palette(path);
-    }
-}
-
-fn load_palette(path: PathBuf) {
-    jobs::spawn(
-        Com::No,
-        move || read_palette(&path),
-        |r| match r {
-            Ok(colors) => ui::editor_do(|ed, _| ed.set_palette(colors)),
-            Err(e) => error(&format!("paintSimple cannot read this palette.\n\n{e}")),
-        },
-    );
-}
-
-/// Colors > Save Colors: the colour box to a palette file.
-pub fn save_colors() {
-    if busy() {
-        return;
-    }
-    let Some((path, index)) = save_dialog("Save Colors", &palette_types(), 1, "untitled") else { return };
-    let format = palette_format(&path, index);
-    let Some(colors) = ui::with_editor(|ed, _| ed.palette_colors()) else { return };
-    jobs::spawn(
-        Com::No,
-        move || {
-            // The colour box's rows are 14 swatches.
-            let bytes = palette::write(&colors, format, APP, 14)?;
-            settings::write_atomic(&path, &bytes).map_err(|e| e.to_string())
-        },
-        |r| {
-            if let Err(e) = r {
-                error(&e);
-            }
-        },
-    );
-}
-
-// ---- Files dropped on the window.
-
-/// `WM_DROPFILES`: the first file opens as [`open_dropped`] opens it.
-pub fn dropped(hdrop: HDROP) {
-    // SAFETY: `hdrop` came with WM_DROPFILES and is ours until DragFinish.
-    let path = unsafe {
-        let count = DragQueryFileW(hdrop, u32::MAX, None);
-        let first = (count > 0).then(|| {
-            let len = DragQueryFileW(hdrop, 0, None) as usize;
-            let mut buf = vec![0u16; len + 1];
-            DragQueryFileW(hdrop, 0, Some(&mut buf));
-            PathBuf::from(String::from_utf16_lossy(&buf[..len]))
-        });
-        DragFinish(hdrop);
-        first
-    };
-    if let Some(path) = path {
-        open_dropped(path);
-    }
-}
-
-/// A dropped file opens, if it is a picture, after asking to save unsaved
-/// changes; a file that is no picture is tried as a palette, as jspaint
-/// does.
-fn open_dropped(path: PathBuf) {
-    if busy() {
-        return;
-    }
-    enum Dropped {
-        Picture(Document, bool),
-        Palette(Vec<u32>),
-    }
-    set_busy(Some(format!("Opening {}...", display(&path))));
-    let p = path.clone();
-    jobs::spawn(
-        Com::Yes,
-        move || match decode_document(&p) {
-            Ok((doc, t)) => Ok(Dropped::Picture(doc, t)),
-            Err(as_picture) => match read_palette(&p) {
-                Ok(colors) => Ok(Dropped::Palette(colors)),
-                Err(as_palette) => Err(format!(
-                    "paintSimple cannot open this file.\n\nAs a picture: {as_picture}\nAs a palette: {as_palette}"
-                )),
-            },
-        },
-        move |r| {
-            set_busy(None);
-            match r {
-                Ok(Dropped::Picture(doc, t)) => confirm_discard(move || install(doc, t, Some(path), true)),
-                Ok(Dropped::Palette(colors)) => ui::editor_do(|ed, _| ed.set_palette(colors)),
-                Err(e) => error(&e),
-            }
-            after_busy();
-        },
-    );
-}
-
-/// What another program dropped (`transfer`): a file opens as
-/// [`open_dropped`] opens it; a picture given only as bytes opens as a new
-/// picture with no file, after asking to save unsaved changes.
-pub fn open_transfer(t: Transfer) {
-    if busy() {
-        return;
-    }
-    let name = match t {
-        Transfer::File(path) => return open_dropped(path),
-        Transfer::Bytes { ref name, .. } => name.clone(),
-        Transfer::Png(_) | Transfer::Dib(_) => "the picture".to_string(),
-    };
-    set_busy(Some(format!("Opening {name}...")));
-    jobs::spawn(
-        Com::Yes,
-        move || decode_transfer(t).and_then(|d| Ok(to_document(d)?)),
-        |r| {
-            set_busy(None);
-            match r {
-                Ok((doc, t)) => confirm_discard(move || install(doc, t, None, false)),
-                Err(e) => refuse(e),
-            }
-            after_busy();
-        },
-    );
-}
-
-/// Decodes what a data object held; runs on a worker.
-pub(crate) fn decode_transfer(t: Transfer) -> Result<Decoded, codec::Failure> {
-    match t {
-        Transfer::File(path) => codec::decode_file(&path),
-        Transfer::Bytes { name, bytes } => codec::decode_named(&bytes, &name),
-        Transfer::Png(bytes) => Ok(codec::decode_bytes(&bytes)?),
-        Transfer::Dib(bytes) => Ok(codec::finish(paint_core::dib::decode(&bytes)?)),
-    }
-}
-
-/// Posts `WM_DROPFILES` for `path` to `main`, with an HDROP built here as
-/// the shell builds one: what a drop from Explorer delivers.
-fn post_drop(main: HWND, path: &Path) -> bool {
-    // DROPFILES: offset of the names, the point, fNC, fWide; then the
-    // names, each NUL-terminated, and a final NUL.
-    let names: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain([0, 0]).collect();
-    let header = 20usize;
-    let size = header + names.len() * 2;
-    // SAFETY: a fresh block of `size` bytes, written within bounds while
-    // locked; ownership passes to the window with the message, which
-    // frees it with DragFinish.
-    unsafe {
-        let Ok(h) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size) else { return false };
-        let p = GlobalLock(h) as *mut u8;
-        if p.is_null() {
-            return false;
-        }
-        p.cast::<u32>().write_unaligned(header as u32);
-        p.add(16).cast::<u32>().write_unaligned(1);
-        std::ptr::copy_nonoverlapping(names.as_ptr().cast::<u8>(), p.add(header), names.len() * 2);
-        let _ = GlobalUnlock(h);
-        PostMessageW(Some(main), WM_DROPFILES, WPARAM(h.0 as usize), LPARAM(0)).is_ok()
-    }
-}
-
 // ---- Test commands.
 
-/// `WM_COPYDATA` with `--unattended`: a UTF-16 line `verb argument`.
-/// Verbs: `answer yes|no|cancel|ok` queues a message box's answer; `file
-/// <path>` queues a file dialog's (`file` alone queues a Cancel); `command
-/// <name>` runs a menu command (new, open, save, save-as, exit, cut, copy,
-/// paste, copy-to, paste-from, get-colors, save-colors, select-all, the
-/// dialogs flip-rotate, stretch-skew, attributes, custom-zoom,
-/// edit-colors and about, the tool windows history, text-toolbar and
-/// show-thumbnail, and theme-<key> with a theme's settings key); `drop
-/// <path>` drops a file on the window; `composition <hwnd>` writes
-/// `ime::report` of a window of the app's to `composition.log` beside
-/// `messages.log`; `compose <text>` has the input method compose a text
-/// in the main window. Returns whether it was taken; a
-/// command that opens a dialog returns once the dialog has closed.
-pub fn test_command(lp: LPARAM) -> bool {
+/// A line `verb argument` from standard input, with `--unattended`. Verbs:
+/// `answer yes|no|cancel|ok` queues a message box's answer; `file <path>`
+/// queues a file window's (`file` alone queues a Cancel); `command <name>`
+/// names a menu command (new, open, save, save-as, exit, cut, copy, paste,
+/// copy-to, paste-from, get-colors, save-colors, select-all, the dialogs
+/// flip-rotate, stretch-skew, attributes, custom-zoom, edit-colors and
+/// about, the tool windows history, text-toolbar and show-thumbnail, and
+/// theme-<key> with a theme's settings key). `None`: the line was not
+/// taken; `Some(Some(c))`: the caller is to run `c`.
+pub fn test_command(line: &str) -> Option<Option<Command>> {
     if with(|s| s.test.is_some()) != Some(true) {
-        return false;
+        return None;
     }
-    // SAFETY: for WM_COPYDATA, lParam points at a COPYDATASTRUCT whose
-    // data stays valid until the message returns; it is copied at once.
-    let text = unsafe {
-        let cds = &*(lp.0 as *const COPYDATASTRUCT);
-        if cds.dwData != TEST_COMMAND || cds.lpData.is_null() {
-            return false;
-        }
-        let units = std::slice::from_raw_parts(cds.lpData as *const u16, cds.cbData as usize / 2);
-        String::from_utf16_lossy(units)
-    };
-    let text = text.trim_end_matches('\0');
-    let (verb, arg) = text.split_once(' ').unwrap_or((text, ""));
+    let line = line.trim_end_matches(['\r', '\n']);
+    let (verb, arg) = line.split_once(' ').unwrap_or((line, ""));
     match verb {
         "answer" => {
             let a = match arg {
@@ -1208,30 +1088,492 @@ pub fn test_command(lp: LPARAM) -> bool {
                 "history" => Command::History,
                 "text-toolbar" => Command::TextToolbar,
                 "show-thumbnail" => Command::ShowThumbnail,
-                _ => match arg.strip_prefix("theme-").and_then(ThemeId::from_key) {
-                    Some(t) => Command::Theme(t),
-                    None => return false,
-                },
+                _ => Command::Theme(ThemeId::from_key(arg.strip_prefix("theme-")?)?),
             };
-            ui::run_command(c);
+            return Some(Some(c));
         }
-        "composition" => {
-            let Ok(hwnd) = arg.parse::<usize>() else { return false };
-            let log = with(|s| s.test.as_ref().and_then(|t| t.log.clone())).flatten();
-            let Some(log) = log else { return false };
-            let report = crate::ime::report(HWND(hwnd as *mut _));
-            return std::fs::write(log.with_file_name("composition.log"), report).is_ok();
-        }
-        "compose" => return crate::ime::compose(ui::main_window(), arg),
-        "drop" => return post_drop(ui::main_window(), Path::new(arg)),
-        _ => return false,
+        _ => return None,
     }
-    true
+    Some(None)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     use super::*;
+
+    const WHITE: u32 = 0xFFFF_FFFF;
+    const RED: u32 = 0xFFFF_0000;
+    const BLUE: u32 = 0xFF00_00FF;
+
+    thread_local! {
+        static CLOSED: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// A program of its own: a data folder that goes when dropped.
+    struct Program(PathBuf);
+
+    impl Drop for Program {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn folder_for(name: &str) -> Program {
+        let dir = std::env::temp_dir().join(format!("paintSimple-files-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Program(dir)
+    }
+
+    fn args(dir: &Path, unattended: bool) -> Args {
+        Args {
+            pos: None,
+            noactivate: false,
+            topmost: false,
+            zoom_pct: 100,
+            size: (8, 8),
+            exit_after_first_frame: false,
+            timing_log: None,
+            file: None,
+            data_dir: Some(dir.to_path_buf()),
+            unattended,
+        }
+    }
+
+    fn begin(args: &Args) {
+        start(args);
+        set_closer(|| CLOSED.set(CLOSED.get() + 1));
+    }
+
+    fn program(name: &str) -> Program {
+        let p = folder_for(name);
+        begin(&args(&p.0, true));
+        p
+    }
+
+    fn run(line: &str) {
+        assert_eq!(test_command(line), Some(None), "{line}");
+    }
+
+    fn file(path: &Path) {
+        run(&format!("file {}", path.display()));
+    }
+
+    fn until(what: &str, ready: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            jobs::run_finished();
+            if ready() {
+                return;
+            }
+            assert!(Instant::now() < end, "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn idle() {
+        until("the job", || !busy());
+    }
+
+    /// A change to the picture: one undo step.
+    fn draw(color: u32) {
+        host::editor_do(|ed, _| ed.show_saved(Pixels { width: 8, height: 8, pixels: vec![color; 64] }, "Draw"));
+    }
+
+    fn pixel() -> u32 {
+        host::with_editor(|ed, _| ed.doc().pixels()[0]).unwrap()
+    }
+
+    fn picture(path: &Path, color: u32) {
+        let image = Pixels { width: 8, height: 8, pixels: vec![color; 64] };
+        codec::encode_file(path, SaveFormat::Png, &image).unwrap();
+    }
+
+    fn color_of(path: &Path) -> u32 {
+        codec::decode_file(path).unwrap().image.pixels[0]
+    }
+
+    fn log(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("messages.log")).unwrap_or_default()
+    }
+
+    #[test]
+    fn opening_asks_about_unsaved_changes() {
+        let p = program("open");
+        let (a, saved) = (p.0.join("a.png"), p.0.join("mine.png"));
+        picture(&a, BLUE);
+        draw(RED);
+        // Cancel: nothing happens, and no file window is asked for.
+        run("answer cancel");
+        file(&a);
+        open();
+        assert!(!busy());
+        assert_eq!((pixel(), title()), (RED, "untitled - paintSimple".into()));
+        // Yes, then Cancel in Save As: nothing happens.
+        run("answer yes");
+        with(|s| s.test.as_mut().unwrap().paths.clear());
+        run("file");
+        open();
+        assert!(!busy() && unsaved() && pixel() == RED);
+        // Yes: saved first, then the other picture is opened.
+        run("answer yes");
+        file(&saved);
+        file(&a);
+        open();
+        until("saved and opened", || !busy() && pixel() == BLUE);
+        assert_eq!((color_of(&saved), title()), (RED, "a.png - paintSimple".into()));
+        assert!(!unsaved());
+        assert_eq!(recent_files()[0], a.to_string_lossy());
+        // No: the changes go.
+        draw(RED);
+        run("answer no");
+        file(&saved);
+        open();
+        idle();
+        assert_eq!(title(), "mine.png - paintSimple");
+        assert_eq!(color_of(&a), BLUE);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_opened_changes_nothing() {
+        let p = program("bad-open");
+        let bad = p.0.join("bad.png");
+        std::fs::write(&bad, "not a picture").unwrap();
+        draw(RED);
+        run("answer no");
+        file(&bad);
+        open();
+        idle();
+        assert_eq!((pixel(), title()), (RED, "untitled - paintSimple".into()));
+        assert!(unsaved() && recent_files().is_empty());
+        assert_eq!(log(&p.0).lines().count(), 2, "{}", log(&p.0));
+    }
+
+    #[test]
+    fn the_command_line_file_that_cannot_be_opened_leaves_it_untitled() {
+        let p = folder_for("command-line");
+        let mut a = args(&p.0, true);
+        a.file = Some(p.0.join("gone.png"));
+        begin(&a);
+        assert_eq!(title(), "gone.png - paintSimple");
+        idle();
+        assert_eq!(title(), "untitled - paintSimple");
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_picture_unsaved() {
+        let p = program("bad-save");
+        draw(RED);
+        file(&p.0.join("no such folder").join("a.png"));
+        assert!(save());
+        idle();
+        assert!(unsaved());
+        assert_eq!(title(), "untitled - paintSimple");
+        // The close that wanted the save stays open.
+        run("answer yes");
+        file(&p.0.join("no such folder").join("a.png"));
+        assert!(!exit());
+        idle();
+        assert_eq!(CLOSED.get(), 0);
+        assert!(unsaved());
+    }
+
+    #[test]
+    fn closing_asks_about_unsaved_changes() {
+        let p = program("close");
+        let a = p.0.join("a.png");
+        draw(RED);
+        run("answer cancel");
+        assert!(!exit());
+        assert_eq!(CLOSED.get(), 0);
+        run("answer yes");
+        file(&a);
+        assert!(!exit());
+        assert_eq!(CLOSED.get(), 0, "not before the save ends");
+        idle();
+        assert_eq!((CLOSED.get(), color_of(&a)), (1, RED));
+        draw(BLUE);
+        run("answer no");
+        assert!(exit());
+        assert_eq!((CLOSED.get(), color_of(&a)), (2, RED));
+    }
+
+    #[test]
+    fn a_close_during_a_save_waits_for_it() {
+        let p = program("close-busy");
+        let a = p.0.join("a.png");
+        draw(RED);
+        file(&a);
+        assert!(save());
+        assert!(!exit() && CLOSED.get() == 0);
+        idle();
+        assert_eq!((CLOSED.get(), color_of(&a)), (1, RED));
+    }
+
+    #[test]
+    fn a_second_request_while_busy_does_nothing() {
+        let p = program("twice");
+        let (a, b) = (p.0.join("a.png"), p.0.join("b.png"));
+        picture(&a, RED);
+        picture(&b, BLUE);
+        file(&a);
+        open();
+        file(&b);
+        open();
+        new_document();
+        assert!(!save());
+        idle();
+        assert_eq!(pixel(), RED);
+        assert_eq!(with(|s| s.test.as_ref().unwrap().paths.len()), Some(1));
+    }
+
+    #[test]
+    fn a_picture_changed_during_a_save_stays_unsaved() {
+        let p = program("changed");
+        let a = p.0.join("a.png");
+        draw(RED);
+        run("answer yes");
+        file(&a);
+        assert!(!exit());
+        // What `ui` holds back while busy.
+        draw(BLUE);
+        idle();
+        assert_eq!((color_of(&a), pixel(), CLOSED.get()), (RED, BLUE, 0));
+        assert!(unsaved());
+        assert_eq!(title(), "a.png - paintSimple");
+    }
+
+    #[test]
+    fn a_blank_being_saved_is_not_recolored() {
+        let p = program("blank");
+        assert!(has_no_file());
+        file(&p.0.join("a.png"));
+        assert!(save());
+        assert!(!has_no_file());
+        idle();
+    }
+
+    #[test]
+    fn an_added_extension_does_not_replace_a_file_unasked() {
+        let p = program("replace");
+        let a = p.0.join("a.png");
+        picture(&a, BLUE);
+        draw(RED);
+        file(&p.0.join("a"));
+        run("answer no");
+        assert!(!save());
+        assert!(!busy() && unsaved() && color_of(&a) == BLUE);
+        file(&p.0.join("a"));
+        run("answer yes");
+        assert!(save());
+        idle();
+        assert_eq!(color_of(&a), RED);
+        // Typed in full, the system's window has asked: no second question.
+        draw(BLUE);
+        file(&a);
+        assert!(save_as());
+        idle();
+        assert_eq!(log(&p.0).lines().count(), 2, "{}", log(&p.0));
+    }
+
+    #[test]
+    fn no_borrow_is_held_around_a_system_window() {
+        let p = folder_for("borrow");
+        let a = p.0.join("a.png");
+        begin(&args(&p.0, false));
+        // Each stand-in does what may happen under the real window.
+        let inside = || {
+            let _ = (title(), busy(), has_no_file());
+            host::with_editor(|_, _| ());
+            assert!(!exit(), "a close while a system window is up is ignored");
+            new_document();
+            on_timer();
+        };
+        let boxes = Rc::new(Cell::new(0));
+        let count = boxes.clone();
+        // Yes to "Save changes?".
+        host::MESSAGE_BOX.set(Some(Rc::new(move |_: &str, _: &[&str]| {
+            // Counted first, so a close that gets through fails here instead
+            // of putting up boxes without end.
+            count.set(count.get() + 1);
+            assert_eq!(count.get(), 1, "a second box over the first");
+            inside();
+            0
+        })));
+        let to = a.clone();
+        host::SAVE_FILE.set(Some(Rc::new(move |types: &[(String, String)], _: &Path| {
+            inside();
+            // The current format is listed first.
+            assert_eq!(types[0].0, "PNG (*.png)");
+            Some((to.clone(), None))
+        })));
+        draw(RED);
+        assert!(!exit());
+        idle();
+        assert_eq!((boxes.get(), CLOSED.get(), color_of(&a)), (1, 1, RED));
+        let from = a.clone();
+        host::OPEN_FILE.set(Some(Rc::new(move || {
+            inside();
+            Some(from.clone())
+        })));
+        open();
+        idle();
+        assert_eq!(title(), "a.png - paintSimple");
+    }
+
+    #[test]
+    fn a_box_that_is_closed_or_cannot_show_answers_cancel() {
+        let p = folder_for("boxes");
+        begin(&args(&p.0, false));
+        host::MESSAGE_BOX.set(Some(Rc::new(|_: &str, _: &[&str]| 2)));
+        assert_eq!(ask("?", Buttons::YesNo, Icon::Question), Answer::Cancel);
+        assert_eq!(ask("?", Buttons::YesNoCancel, Icon::Question), Answer::Cancel);
+    }
+
+    #[test]
+    fn the_chosen_type_is_reported_by_its_place_in_the_list() {
+        let p = folder_for("types");
+        begin(&args(&p.0, false));
+        let types = save_types();
+        let jpeg = save_index(SaveFormat::Jpeg);
+        for (picked, expected) in [(Some(0), jpeg), (Some(1), 1), (Some(jpeg), jpeg + 1), (None, jpeg)] {
+            host::SAVE_FILE
+                .set(Some(Rc::new(move |_: &[(String, String)], path: &Path| Some((path.to_path_buf(), picked)))));
+            assert_eq!(save_dialog("Save As", &types, jpeg, "a").unwrap().1, expected, "{picked:?}");
+        }
+    }
+
+    #[test]
+    fn closing_writes_the_settings_and_keeps_what_others_added() {
+        let p = folder_for("settings");
+        // As the Win32 program wrote them.
+        let old = "# paintSimple settings\r\nwindow=10,20,800,600\r\nmaximized=0\r\n\
+                   recent=C:\\old.png\r\nfrom-the-future=1\r\n";
+        std::fs::write(p.0.join(settings::FILE), old).unwrap();
+        begin(&args(&p.0, true));
+        let mut other = settings::load(&p.0);
+        settings::add_recent(&mut other.recent, Path::new("/other.png"));
+        settings::save(&p.0, &other).unwrap();
+        // Wayland: a size and no position.
+        host::PLACED.set(crate::window::Placed { position: None, size: (640, 480), maximized: true });
+        assert!(exit());
+        let now = settings::load(&p.0);
+        assert_eq!(now.recent, [PathBuf::from("/other.png"), PathBuf::from(r"C:\old.png")]);
+        assert_eq!(now.window, Some(Placement { x: 10, y: 20, w: 640, h: 480, maximized: true }));
+        assert!(now.to_text().contains("from-the-future=1"));
+    }
+
+    /// The files of program `id`'s copy that are there.
+    fn copy_of(dir: &Path, id: &str) -> bool {
+        dir.join("recovery").join(format!("{id}.png")).exists()
+    }
+
+    fn own_id() -> String {
+        with(|s| s.recovery_id.clone()).unwrap()
+    }
+
+    /// Lets the timer see the change and then sit through the quiet time.
+    fn write_copy(dir: &Path) {
+        let now = Instant::now();
+        on_timer_at(now);
+        on_timer_at(now + recovery::QUIET);
+        let id = own_id();
+        until("the copy", || copy_of(dir, &id) && with(|s| !s.schedule.writing) == Some(true));
+    }
+
+    #[test]
+    fn a_recovery_copy_is_written_and_removed() {
+        let p = program("copy");
+        draw(RED);
+        write_copy(&p.0);
+        let id = own_id();
+        // Saved: removed.
+        file(&p.0.join("a.png"));
+        assert!(save());
+        idle();
+        on_timer();
+        assert!(!copy_of(&p.0, &id));
+        // A clean close removes it too.
+        draw(BLUE);
+        write_copy(&p.0);
+        run("answer no");
+        assert!(exit());
+        assert!(!copy_of(&p.0, &id));
+    }
+
+    /// A copy left by a program that is gone, holding `png`, and the offer
+    /// of it waiting.
+    fn orphan(dir: &Path, png: Option<&str>) {
+        let recovery = dir.join("recovery");
+        let image = Pixels { width: 8, height: 8, pixels: vec![BLUE; 64] };
+        let (lock, r) = recovery::write(&recovery, "r1-1", &image, &recovery::Meta::default(), None);
+        r.unwrap();
+        drop(lock);
+        if let Some(bytes) = png {
+            std::fs::write(recovery.join("r1-1.png"), bytes).unwrap();
+        }
+        window_started();
+        until("the scan", || with(|s| s.offer.is_some()) == Some(true));
+    }
+
+    #[test]
+    fn a_recovery_copy_is_offered() {
+        let p = program("offer");
+        orphan(&p.0, None);
+        run("answer yes");
+        on_timer();
+        idle();
+        assert_eq!((pixel(), title()), (BLUE, "untitled - paintSimple".into()));
+        assert!(unsaved() && !has_no_file() && !copy_of(&p.0, "r1-1"));
+    }
+
+    #[test]
+    fn a_refused_recovery_copy_is_removed() {
+        let p = program("refuse");
+        orphan(&p.0, None);
+        run("answer no");
+        on_timer();
+        assert!(!busy() && pixel() == WHITE && !copy_of(&p.0, "r1-1"));
+    }
+
+    #[test]
+    fn a_recovery_copy_not_taken_is_kept() {
+        // Cancel at the save question, then a copy that cannot be decoded.
+        let p = program("keep");
+        orphan(&p.0, None);
+        draw(RED);
+        run("answer yes");
+        run("answer cancel");
+        on_timer();
+        assert!(!busy() && pixel() == RED && copy_of(&p.0, "r1-1"));
+        orphan(&p.0, Some("not a picture"));
+        run("answer yes");
+        run("answer no");
+        on_timer();
+        idle();
+        assert!(pixel() == RED && copy_of(&p.0, "r1-1"));
+        // A box that is closed, or cannot be shown, is not a No.
+        with(|s| s.test = None);
+        host::MESSAGE_BOX.set(Some(Rc::new(|_: &str, _: &[&str]| 2)));
+        orphan(&p.0, None);
+        on_timer_at(Instant::now());
+        assert!(!busy() && copy_of(&p.0, "r1-1"));
+    }
+
+    #[test]
+    fn test_lines_fill_the_queues_and_name_commands() {
+        let _p = program("lines");
+        assert_eq!(test_command("command save-as\n"), Some(Some(Command::SaveAs)));
+        assert_eq!(test_command("command theme-nothing"), None);
+        assert_eq!(test_command("drop /a.png"), None);
+        run("answer ok");
+        assert_eq!(ask("?", Buttons::Ok, Icon::Info), Answer::Ok);
+        with(|s| s.test = None);
+        assert_eq!(test_command("command save"), None);
+    }
 
     #[test]
     fn the_save_prompt_decides() {
