@@ -2,7 +2,7 @@
 //!
 //! Reads every header (OS/2 1.x and 2.x, Windows 3 to V5), 1, 2, 4, 8, 16,
 //! 24 and 32 bits per pixel, RLE4, RLE8, OS/2's RLE24, bit fields, and
-//! hands an embedded PNG or JPEG to WIC. Alpha follows jspaint's BMP
+//! hands an embedded PNG or JPEG to `common`. Alpha follows jspaint's BMP
 //! reader: a 16- or 32-bit image has alpha only through an alpha mask (in
 //! a V3 or later header, or BI_ALPHABITFIELDS), and a 32-bit BI_RGB image
 //! with a 40-byte header is opaque. Where alpha is less certain (BI_RGB
@@ -21,7 +21,7 @@ use paint_core::editor::Pixels;
 use paint_core::quantize;
 
 use super::util::{self, Reader, argb, scale_to_8};
-use super::{Error, wic};
+use super::{Error, common};
 
 const BI_RGB: u32 = 0;
 const BI_RLE8: u32 = 1;
@@ -91,7 +91,7 @@ pub fn decode_dib(dib: &[u8], data_at: Option<usize>, mode: Mode) -> Result<Pixe
     let mut img = util::blank(info.width, info.height)?;
     match (info.compression, info.bpp) {
         (BI_JPEG | BI_PNG, _) if !info.os2 => {
-            let inner = wic::decode(data)?;
+            let inner = common::decode(data)?;
             if (inner.width, inner.height) != (info.width, info.height) {
                 return Err(Error::Bad("embedded image size"));
             }
@@ -504,7 +504,7 @@ pub fn encode_24(img: &Pixels) -> Vec<u8> {
 /// A packed V5 DIB with alpha: the body of a 32-bit BMP.
 pub fn dib_v5(img: &Pixels) -> Vec<u8> {
     let mut dib = v5_header(img.width, img.height);
-    let pixels = bottom_up(img, img.width as usize * 4, |row, out| out.extend_from_slice(wic::as_bytes(row)));
+    let pixels = bottom_up(img, img.width as usize * 4, |row, out| out.extend_from_slice(common::as_bytes(row)));
     dib.extend(pixels);
     dib
 }
@@ -519,7 +519,7 @@ pub fn encode_32(img: &Pixels) -> Vec<u8> {
 /// alpha.
 pub fn icon_dib(img: &Pixels) -> Vec<u8> {
     let w = img.width as usize;
-    let colours = bottom_up(img, w * 4, |row, out| out.extend_from_slice(wic::as_bytes(row)));
+    let colours = bottom_up(img, w * 4, |row, out| out.extend_from_slice(common::as_bytes(row)));
     let mask = bottom_up(img, w.div_ceil(8), |row, out| {
         for chunk in row.chunks(8) {
             let mut byte = 0u8;
@@ -618,6 +618,37 @@ mod tests {
         let b = file(&h, &[], &[0x0F, 0x8F, 0xF0, 0x00]);
         let p = decode(&b).unwrap();
         assert_eq!(p.pixels, vec![0x88FF_0000 | 0xFF, 0x0000_FF00]);
+    }
+
+    /// 5-6-5 masks leave the alpha mask empty, so `scale_to_8` gets 0 bits
+    /// inside the pixel loop (see its comment).
+    #[test]
+    fn sixteen_bit_565_bitmaps_decode() {
+        let (w, h) = (37u32, 5u32);
+        // Every alpha, colour under it; the file keeps 5, 6 and 5 bits.
+        let source = img(w, h, |x, y| ((x * 7 + y * 31) % 256) << 24 | (x * 0x0001_0307 + y * 0x0007_0503) & 0xFF_FFFF);
+        let mut pixels = Vec::new();
+        // Bottom-up, each row padded from 74 bytes to 76.
+        for row in source.pixels.chunks(w as usize).rev() {
+            for &c in row {
+                let v = ((c >> 8) & 0xF800) | ((c >> 5) & 0x7E0) | ((c >> 3) & 0x1F);
+                pixels.extend_from_slice(&(v as u16).to_le_bytes());
+            }
+            pixels.extend_from_slice(&[0, 0]);
+        }
+        let masks: Vec<u8> = [0xF800u32, 0x07E0, 0x001F].iter().flat_map(|m| m.to_le_bytes()).collect();
+        let p = decode(&file(&header(40, w as i32, h as i32, 16, BI_BITFIELDS, 0), &masks, &pixels)).unwrap();
+        // The bits kept, repeated into the bits dropped.
+        let want: Vec<u32> = source
+            .pixels
+            .iter()
+            .map(|&c| {
+                let (r, g, b) = ((c >> 16) & 0xF8, (c >> 8) & 0xFC, c & 0xF8);
+                0xFF00_0000 | ((r | r >> 5) << 16) | ((g | g >> 6) << 8) | (b | b >> 5)
+            })
+            .collect();
+        assert_eq!((p.width, p.height), (w, h));
+        assert_eq!(p.pixels, want);
     }
 
     #[test]

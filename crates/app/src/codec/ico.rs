@@ -3,7 +3,7 @@
 //! Reading opens the largest image (most pixels, then most bits per
 //! pixel), measured from the image's own header rather than the
 //! directory, which stores 256 as 0 and cannot say more. An entry is a
-//! PNG (read through WIC) or a DIB (`bmp`). An animated cursor opens at
+//! PNG (read through `common`) or a DIB (`bmp`). An animated cursor opens at
 //! the frame its sequence shows first.
 //!
 //! Writing makes one entry of the picture's size; a picture larger than
@@ -14,7 +14,7 @@
 use paint_core::editor::Pixels;
 
 use super::util::{self, Reader};
-use super::{Error, bmp, encode, wic};
+use super::{Error, bmp, common, encode};
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 
@@ -75,8 +75,11 @@ pub fn decode(bytes: &[u8]) -> Result<Pixels, Error> {
     entries.sort_by(|a, b| b.area.cmp(&a.area).then(b.bpp.cmp(&a.bpp)));
     let mut last = Error::Bad("no icon entries");
     for e in entries {
-        let got =
-            if e.data.starts_with(PNG) { wic::decode(e.data) } else { bmp::decode_dib(e.data, None, bmp::Mode::Icon) };
+        let got = if e.data.starts_with(PNG) {
+            common::decode(e.data)
+        } else {
+            bmp::decode_dib(e.data, None, bmp::Mode::Icon)
+        };
         match got {
             Ok(p) => return Ok(p),
             Err(err) => last = err,

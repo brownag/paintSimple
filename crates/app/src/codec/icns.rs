@@ -1,13 +1,13 @@
 //! Apple icon files (ICNS): the largest image of the family. PNG entries
-//! go through WIC; JPEG 2000 entries only if a JPEG 2000 WIC codec is
-//! installed, which Windows lacks; ARGB entries and 24-bit RGB entries
+//! go through `common`, as do JPEG 2000 entries, which it does not read;
+//! ARGB entries and 24-bit RGB entries
 //! (with their 8-bit masks) through the format's own run-length coding.
 //! The 1-, 4- and 8-bit entries of classic Mac OS are not read.
 
 use paint_core::editor::Pixels;
 
 use super::util::{self, Reader, argb};
-use super::{Error, wic};
+use super::{Error, common};
 
 pub fn sniff(b: &[u8]) -> bool {
     b.len() >= 8 && &b[..4] == b"icns"
@@ -107,7 +107,7 @@ pub fn decode(bytes: &[u8]) -> Result<Pixels, Error> {
     let mut last = Error::Bad("no readable ICNS entries");
     for (_, data) in found {
         let got = match data {
-            Data::Encoded(b) => wic::decode(b),
+            Data::Encoded(b) => common::decode(b),
             Data::Argb(b, s) => argb_entry(b, s),
             Data::Rgb(b, s, mask) => rgb_entry(b, s, mask),
         };

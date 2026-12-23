@@ -9,6 +9,7 @@
 
 mod args;
 mod art;
+mod codec;
 mod commands;
 mod settings;
 mod shared;
