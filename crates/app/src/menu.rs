@@ -2,51 +2,27 @@
 //! style and driven by the mouse and the keyboard as Windows 98's are.
 //!
 //! The bar is part of the main window's chrome (`chrome::Layout::menu_bar`).
-//! Each open menu is a popup window that never takes the activation, so
-//! the keyboard focus stays in the main window, which hands its keys here
-//! while the menus are active. While they are, the main window holds the
-//! mouse capture: a click anywhere else closes them and does nothing
+//! Each open menu is to be a popup window that never takes the activation,
+//! so the keyboard focus stays in the main window, which hands its keys
+//! here while the menus are active. While they are, the main window holds
+//! the mouse capture: a click anywhere else closes them and does nothing
 //! more, as in Windows.
 //!
 //! [`Menus`] is the menu loop's state, pure and tested below. It works in
 //! the main window's client coordinates and asks an [`Env`] for item
-//! states, text widths and the room on screen. The rest of the module is
-//! the Win32 side: the popup windows, painting, the capture and the
-//! submenu timer. Behaviour follows jspaint's os-gui `MenuBar.js` and
-//! Windows 98 (research/jspaint-map.md section 1.5); sizes follow Paint
-//! 98's menu bar, measured on jspaint's `images/mspaint-win98-reference.png`,
+//! states, text widths and the room on screen. The rest of the module
+//! draws the bar and the menus; the popup windows, the input, the capture
+//! and the submenu timer come back with the window, in milestone 4.
+//! Behaviour follows jspaint's os-gui `MenuBar.js` and Windows 98
+//! (research/jspaint-map.md section 1.5); sizes follow Paint 98's menu
+//! bar, measured on jspaint's `images/mspaint-win98-reference.png`,
 //! and os-gui's menu CSS.
-
-use std::cell::RefCell;
-use std::sync::Arc;
-
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
-};
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, CreateCompatibleDC, DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    DeleteDC, DrawTextW, EndPaint, GdiFlush, GetMonitorInfoW, HDC, HFONT, InvalidateRect, MONITOR_DEFAULTTONEAREST,
-    MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ScreenToClient, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
-};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_DOWN, VK_ESCAPE, VK_F10, VK_LEFT, VK_MENU, VK_RETURN,
-    VK_RIGHT, VK_SHIFT, VK_UP,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, IDC_ARROW, KillTimer, LoadCursorW,
-    MA_NOACTIVATE, RegisterClassExW, SPI_GETMENUSHOWDELAY, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SetCursor, SetTimer, ShowWindow, SystemParametersInfoW, ULW_OPAQUE, UpdateLayeredWindow, WM_ERASEBKGND,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
-};
-use windows::core::{PCWSTR, w};
 
 use crate::chrome::{Backbuffer, Painter, contains, inset, intersects, rc};
 use crate::commands::{self, Command, Item, MENUS};
-use crate::shared::{Shared, Theme, colorref};
-use crate::{files, ui};
+use crate::shared::Theme;
+use crate::sys::{DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, RECT};
+use crate::uitext::HFONT;
 
 // Sizes in pixels at 100%, times the UI scale.
 /// The menu bar's height, without the line under it.
@@ -828,67 +804,46 @@ fn item_colors(t: &Theme, enabled: bool, hot: bool) -> (u32, Option<u32>) {
     }
 }
 
-/// `text` at `r` in `dc`'s font, with `flags`.
-fn draw_text(dc: HDC, text: &str, mut r: RECT, flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT) {
-    // DrawTextW reads an empty slice's dangling pointer (draw.rs `text`).
-    if text.is_empty() {
-        return;
-    }
-    let mut wide: Vec<u16> = text.encode_utf16().collect();
-    // SAFETY: a memory DC of ours; the buffer and rectangle outlive the
-    // call.
-    unsafe {
-        DrawTextW(dc, &mut wide, &mut r, flags);
-    }
-}
-
 /// Draws an open menu into `buf` at its top-left.
 fn draw_popup(buf: &mut Backbuffer, p: &Popup, t: &Theme, s: i32, font: HFONT) {
     let (w, h) = (p.geom.w, p.geom.h);
     let row_h = |i: usize| p.geom.rows[i].1 - p.geom.rows[i].0;
-    if let Some(mut canvas) = buf.canvas() {
-        let mut pt = Painter::new(&mut canvas, s, t);
-        let r = rc(0, 0, w, h);
-        pt.fill(r, t.menu);
-        pt.ring(r, t.light, t.dk_shadow);
-        pt.ring(inset(r, s), t.hilight, t.shadow);
-        for (i, e) in p.entries.iter().enumerate() {
-            let (top, bottom) = p.geom.rows[i];
-            if !e.selectable() {
-                let (l, r) = ((FRAME + 1) * s, w - (FRAME + 1) * s);
-                let y = top + 3 * s;
-                pt.fill(rc(l, y, r, y + s), t.shadow);
-                pt.fill(rc(l, y + s, r, y + 2 * s), t.hilight);
-                continue;
-            }
-            let hot = p.hot == Some(i);
-            if hot {
-                pt.fill(rc(FRAME * s, top, w - FRAME * s, bottom), t.selection);
-            }
-            let (fg, emboss) = item_colors(t, e.enabled, hot);
-            let centre_y = |gh: i32| top + (row_h(i) / s - gh) / 2 * s;
-            let mut glyphs: Vec<(&[&str], i32, i32)> = Vec::new();
-            match e.mark {
-                Mark::Check => glyphs.push((&CHECK, FRAME * s + (CHECK_W - 7) / 2 * s, centre_y(7))),
-                Mark::Radio => glyphs.push((&RADIO, FRAME * s + (CHECK_W - 6) / 2 * s, centre_y(6))),
-                Mark::None => {}
-            }
-            if matches!(e.kind, Kind::Submenu(_)) {
-                glyphs.push((&ARROW, p.geom.arrow_x + (ARROW_W - 4) / 2 * s, centre_y(7)));
-            }
-            for (g, x, y) in glyphs {
-                if let Some(e) = emboss {
-                    pt.mask(g, x + s, y + s, e);
-                }
-                pt.mask(g, x, y, fg);
-            }
+    let Some(mut canvas) = buf.canvas() else { return };
+    let mut pt = Painter::new(&mut canvas, s, t);
+    let r = rc(0, 0, w, h);
+    pt.fill(r, t.menu);
+    pt.ring(r, t.light, t.dk_shadow);
+    pt.ring(inset(r, s), t.hilight, t.shadow);
+    for (i, e) in p.entries.iter().enumerate() {
+        let (top, bottom) = p.geom.rows[i];
+        if !e.selectable() {
+            let (l, r) = ((FRAME + 1) * s, w - (FRAME + 1) * s);
+            let y = top + 3 * s;
+            pt.fill(rc(l, y, r, y + s), t.shadow);
+            pt.fill(rc(l, y + s, r, y + 2 * s), t.hilight);
+            continue;
         }
-    }
-    let dc = buf.dc();
-    // SAFETY: our memory DC; the font outlives the paint.
-    unsafe {
-        SelectObject(dc, font.into());
-        SetBkMode(dc, TRANSPARENT);
+        let hot = p.hot == Some(i);
+        if hot {
+            pt.fill(rc(FRAME * s, top, w - FRAME * s, bottom), t.selection);
+        }
+        let (fg, emboss) = item_colors(t, e.enabled, hot);
+        let centre_y = |gh: i32| top + (row_h(i) / s - gh) / 2 * s;
+        let mut glyphs: Vec<(&[&str], i32, i32)> = Vec::new();
+        match e.mark {
+            Mark::Check => glyphs.push((&CHECK, FRAME * s + (CHECK_W - 7) / 2 * s, centre_y(7))),
+            Mark::Radio => glyphs.push((&RADIO, FRAME * s + (CHECK_W - 6) / 2 * s, centre_y(6))),
+            Mark::None => {}
+        }
+        if matches!(e.kind, Kind::Submenu(_)) {
+            glyphs.push((&ARROW, p.geom.arrow_x + (ARROW_W - 4) / 2 * s, centre_y(7)));
+        }
+        for (g, x, y) in glyphs {
+            if let Some(e) = emboss {
+                pt.mask(g, x + s, y + s, e);
+            }
+            pt.mask(g, x, y, fg);
+        }
     }
     for (i, e) in p.entries.iter().enumerate() {
         if !e.selectable() {
@@ -900,669 +855,39 @@ fn draw_popup(buf: &mut Backbuffer, p: &Popup, t: &Theme, s: i32, font: HFONT) {
         let shortcut = rc(p.geom.shortcut_x, top, p.geom.arrow_x.max(p.geom.shortcut_x + 1) + s, bottom);
         let flags = DT_LEFT | DT_SINGLELINE | DT_VCENTER;
         for (c, d) in emboss.map(|e| (e, s)).into_iter().chain([(fg, 0)]) {
-            // SAFETY: our memory DC.
-            unsafe { SetTextColor(dc, colorref(c)) };
             let off = |r: RECT| rc(r.left + d, r.top + d, r.right + d, r.bottom + d);
-            draw_text(dc, &e.label, off(label), flags);
+            canvas.text(off(label), &e.label, font, c, flags);
             if !e.shortcut.is_empty() {
-                draw_text(dc, e.shortcut, off(shortcut), flags | DT_NOPREFIX);
+                canvas.text(off(shortcut), e.shortcut, font, c, flags | DT_NOPREFIX);
             }
         }
-    }
-}
-
-// ---- The Win32 side.
-
-const MENU_CLASS: PCWSTR = w!("paintSimple.Menu");
-/// The main window's timer for the submenu delay.
-pub const TIMER_ID: usize = 0x4D45;
-
-/// The menus as the windows show them, to change only what changed.
-#[derive(Default)]
-struct Shown {
-    active: bool,
-    looks: Vec<Look>,
-    status: Option<&'static str>,
-    /// The popup windows, one per open menu, with the id each shows and
-    /// the item it shows highlighted.
-    windows: Vec<(u64, HWND, Option<usize>)>,
-}
-
-struct Glue {
-    m: Menus,
-    main: HWND,
-    shared: Arc<Shared>,
-    font: HFONT,
-    /// A memory DC with the menu font selected, for measuring.
-    dc: HDC,
-    buf: Backbuffer,
-    shown: Shown,
-    /// Alt went down and no other key or button since: its release
-    /// gives the bar the focus.
-    alt_tap: bool,
-}
-
-impl Drop for Glue {
-    fn drop(&mut self) {
-        // SAFETY: created in `init`, deleted once; the font is the app's
-        // and is only deselected by the DC's deletion.
-        let _ = unsafe { DeleteDC(self.dc) };
-    }
-}
-
-thread_local! {
-    static GLUE: RefCell<Option<Glue>> = const { RefCell::new(None) };
-}
-
-/// Runs `f` on the menus' state; `None` before `init` and when re-entered
-/// (a bug, caught in debug).
-fn with<R>(f: impl FnOnce(&mut Glue) -> R) -> Option<R> {
-    GLUE.with(|cell| match cell.try_borrow_mut() {
-        Ok(mut g) => g.as_mut().map(f),
-        Err(_) => {
-            debug_assert!(false, "menu state borrowed re-entrantly");
-            None
-        }
-    })
-}
-
-/// The live [`Env`]: item states from the app, widths from the menu
-/// font, the room on the main window's monitor.
-struct Live {
-    dc: HDC,
-    work: RECT,
-}
-
-impl Env for Live {
-    fn entries(&self, items: &'static [Item]) -> Vec<Entry> {
-        entries(items, &files::recent_files(), &ui::command_state)
-    }
-
-    fn measure(&self, text: &str) -> i32 {
-        // DrawTextW reads an empty slice's dangling pointer (draw.rs `text`).
-        if text.is_empty() {
-            return 0;
-        }
-        let mut r = RECT::default();
-        let mut wide: Vec<u16> = text.encode_utf16().collect();
-        // SAFETY: our memory DC with the menu font; buffer and rectangle
-        // outlive the call.
-        unsafe { DrawTextW(self.dc, &mut wide, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_LEFT) };
-        r.right - r.left
-    }
-
-    fn work_area(&self) -> RECT {
-        self.work
-    }
-}
-
-/// The screen position of the main window's client origin.
-fn client_origin(main: HWND) -> POINT {
-    let mut p = POINT::default();
-    // SAFETY: `p` is a local.
-    let _ = unsafe { ClientToScreen(main, &mut p) };
-    p
-}
-
-fn live(g: &Glue) -> Live {
-    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-    // SAFETY: `mi` is a local with its size set.
-    let ok = unsafe { GetMonitorInfoW(MonitorFromWindow(g.main, MONITOR_DEFAULTTONEAREST), &mut mi) }.as_bool();
-    let o = client_origin(g.main);
-    let w = if ok { mi.rcWork } else { rc(-32768, -32768, 32767, 32767) };
-    Live { dc: g.dc, work: rc(w.left - o.x, w.top - o.y, w.right - o.x, w.bottom - o.y) }
-}
-
-/// Sets the menus up for the main window `main`.
-pub fn init(main: HWND, shared: Arc<Shared>) {
-    // SAFETY: the class struct is a local; the name is a static string.
-    unsafe {
-        let wc = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(popup_proc),
-            hInstance: GetModuleHandleW(None).expect("module handle").into(),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            lpszClassName: MENU_CLASS,
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
-    }
-    // SAFETY: a screen-compatible memory DC, deleted when the state drops.
-    let dc = unsafe { CreateCompatibleDC(None) };
-    let g = Glue {
-        m: Menus::default(),
-        main,
-        shared,
-        font: HFONT::default(),
-        dc,
-        buf: Backbuffer::new(),
-        shown: Shown::default(),
-        alt_tap: false,
-    };
-    GLUE.with(|cell| *cell.borrow_mut() = Some(g));
-}
-
-/// The UI scale or the font changed. Sends no messages, so the app may
-/// call it while its state is borrowed; the caller has closed the menus
-/// with [`cancel`] first.
-pub fn set_font(font: HFONT, font_h: i32, s: i32) {
-    with(|g| {
-        g.font = font;
-        // SAFETY: our memory DC; the font is the app's and outlives it
-        // being selected here, until the next call replaces it.
-        unsafe { SelectObject(g.dc, font.into()) };
-        let env = live(g);
-        g.m.set_metrics(s, font_h, &|t| env.measure(t));
-    });
-}
-
-/// The menu bar's height, line included.
-pub fn bar_h() -> i32 {
-    with(|g| g.m.bar_h()).unwrap_or(0)
-}
-
-/// Whether the menus have the mouse and keyboard.
-pub fn active() -> bool {
-    with(|g| g.m.active).unwrap_or(false)
-}
-
-/// Runs an event on the menus, then brings the windows in line with
-/// them and runs the command chosen, if any.
-fn event(f: impl FnOnce(&mut Menus, &dyn Env) -> Effects) {
-    let Some(eff) = with(|g| {
-        let env = live(g);
-        f(&mut g.m, &env)
-    }) else {
-        return;
-    };
-    sync(eff);
-}
-
-/// What [`sync`] carries out once the state is released.
-#[derive(Default)]
-struct Plan {
-    main: HWND,
-    capture: Option<bool>,
-    bar: bool,
-    status: Option<Option<&'static str>>,
-    destroy: Vec<HWND>,
-    invalidate: Vec<HWND>,
-    /// New popups: their id and screen rectangle.
-    create: Vec<(u64, RECT)>,
-}
-
-/// Brings the windows in line with the menus' state: the capture, the
-/// bar, the popup windows, the status bar and the timer; then runs the
-/// chosen command, after every menu has closed.
-fn sync(eff: Effects) {
-    let Some(plan) = with(|g| {
-        let m = &g.m;
-        let sh = &mut g.shown;
-        let mut plan = Plan { main: g.main, ..Default::default() };
-        if m.active != sh.active {
-            plan.capture = Some(m.active);
-            sh.active = m.active;
-        }
-        let looks: Vec<Look> = (0..m.titles.len()).map(|i| m.look(i)).collect();
-        plan.bar = looks != sh.looks;
-        sh.looks = looks;
-        let status = m.status();
-        if status != sh.status {
-            plan.status = Some(status);
-            sh.status = status;
-        }
-        let keep = sh.windows.iter().zip(&m.popups).take_while(|(w, p)| w.0 == p.id).count();
-        plan.destroy = sh.windows.drain(keep..).map(|w| w.1).collect();
-        for (w, p) in sh.windows.iter_mut().zip(&m.popups) {
-            if w.2 != p.hot {
-                w.2 = p.hot;
-                plan.invalidate.push(w.1);
-            }
-        }
-        let o = client_origin(g.main);
-        plan.create = m.popups[keep..]
-            .iter()
-            .map(|p| {
-                let r = p.rect();
-                (p.id, rc(r.left + o.x, r.top + o.y, r.right + o.x, r.bottom + o.y))
-            })
-            .collect();
-        plan
-    }) else {
-        return;
-    };
-    for h in plan.destroy {
-        // SAFETY: a popup of ours; its messages need no state.
-        let _ = unsafe { DestroyWindow(h) };
-    }
-    for h in plan.invalidate {
-        present_popup(h);
-    }
-    for (id, r) in plan.create {
-        if let Some(h) = create_popup(plan.main, r) {
-            with(|g| {
-                let hot = g.m.popups.iter().find(|p| p.id == id).and_then(|p| p.hot);
-                g.shown.windows.push((id, h, hot));
-            });
-            // Its picture first, from the state registered above: a
-            // layered window shows nothing until it has one.
-            present_popup(h);
-            // SAFETY: our popup.
-            let _ = unsafe { ShowWindow(h, SW_SHOWNOACTIVATE) };
-        }
-    }
-    match plan.capture {
-        Some(true) => {
-            // SAFETY: our own window; the arrow is a system cursor.
-            unsafe {
-                SetCapture(plan.main);
-                SetCursor(LoadCursorW(None, IDC_ARROW).ok());
-            }
-            let mut p = POINT::default();
-            // SAFETY: `p` is a local.
-            if unsafe { GetCursorPos(&mut p) }.is_ok() {
-                // SAFETY: `p` is a local.
-                let _ = unsafe { ScreenToClient(plan.main, &mut p) };
-                with(|g| {
-                    if g.m.last.is_none() {
-                        g.m.last = Some((p.x, p.y));
-                    }
-                });
-            }
-        }
-        Some(false) => {
-            // SAFETY: no arguments; the capture changes only if it is ours,
-            // and the WM_CAPTURECHANGED it sends finds the menus closed.
-            unsafe {
-                if GetCapture() == plan.main {
-                    let _ = ReleaseCapture();
-                }
-            }
-        }
-        None => {}
-    }
-    if plan.bar {
-        let mut r = RECT::default();
-        // SAFETY: `r` is a local; GDI takes no rectangle wider than its
-        // coordinate space, so the bar's is the client's width.
-        let _ = unsafe { GetClientRect(plan.main, &mut r) };
-        r.bottom = r.bottom.min(with(|g| g.m.bar_h()).unwrap_or(0));
-        // SAFETY: only queues a paint.
-        let _ = unsafe { InvalidateRect(Some(plan.main), Some(&r), false) };
-    }
-    if let Some(st) = plan.status {
-        ui::set_menu_status(st);
-    }
-    match eff.timer {
-        Timer::Start => {
-            let mut delay = 400u32;
-            // SAFETY: the call writes one u32 into `delay`.
-            let _ = unsafe {
-                SystemParametersInfoW(
-                    SPI_GETMENUSHOWDELAY,
-                    0,
-                    Some((&raw mut delay).cast()),
-                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-                )
-            };
-            // SAFETY: a timer on our own window; it posts WM_TIMER.
-            unsafe { SetTimer(Some(plan.main), TIMER_ID, delay.max(1), None) };
-        }
-        Timer::Stop => {
-            // SAFETY: our own window's timer; failing when none is set is
-            // harmless.
-            let _ = unsafe { KillTimer(Some(plan.main), TIMER_ID) };
-        }
-        Timer::Keep => {}
-    }
-    if let Some(c) = eff.run {
-        ui::run_command(c);
-    }
-}
-
-/// A menu's window, hidden until shown. It is layered, its picture set
-/// whole with UpdateLayeredWindow ([`present_popup`]): a newly shown
-/// window that paints on WM_PAINT reaches the screen one refresh later
-/// than a layered one, which opens as soon as a native menu does
-/// (research/measurements.md, Menus).
-fn create_popup(owner: HWND, r: RECT) -> Option<HWND> {
-    // SAFETY: a registered class; the owner is our main window, which
-    // keeps the popup above it. The popup never activates, so the focus
-    // stays with the owner.
-    let h = unsafe {
-        CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
-            MENU_CLASS,
-            None,
-            WS_POPUP,
-            r.left,
-            r.top,
-            r.right - r.left,
-            r.bottom - r.top,
-            Some(owner),
-            None,
-            GetModuleHandleW(None).ok().map(Into::into),
-            None,
-        )
-    }
-    .ok()?;
-    let off = windows::core::BOOL(1);
-    let square = DWMWCP_DONOTROUND;
-    // SAFETY: a live window of ours; the values are locals of the sizes
-    // given. Square corners and no fade, as Windows 98 menus.
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            h,
-            DWMWA_TRANSITIONS_FORCEDISABLED,
-            (&raw const off).cast(),
-            size_of::<windows::core::BOOL>() as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            h,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&raw const square).cast(),
-            size_of_val(&square) as u32,
-        );
-    }
-    Some(h)
-}
-
-/// A mouse message's point, from window `hwnd`'s client coordinates to
-/// the main window's.
-fn to_main(g: &Glue, hwnd: HWND, lp: LPARAM) -> (i32, i32) {
-    let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
-    if hwnd == g.main {
-        return (x, y);
-    }
-    let mut p = POINT { x, y };
-    // SAFETY: `p` is a local; both windows are ours.
-    unsafe {
-        let _ = ClientToScreen(hwnd, &mut p);
-        let _ = ScreenToClient(g.main, &mut p);
-    }
-    (p.x, p.y)
-}
-
-/// A mouse message for the main window or a popup. Returns whether the
-/// menus took it: while they are active they take every one, and a press
-/// on a title opens its menu.
-pub fn mouse(hwnd: HWND, msg: u32, lp: LPARAM) -> bool {
-    let Some((x, y, active, on_title)) = with(|g| {
-        let (x, y) = to_main(g, hwnd, lp);
-        if msg != WM_MOUSEMOVE {
-            g.alt_tap = false;
-        }
-        (x, y, g.m.active, matches!(g.m.at(x, y), At::Title(_)))
-    }) else {
-        return false;
-    };
-    match msg {
-        WM_MOUSEMOVE => {
-            event(|m, env| m.hover(x, y, env));
-            active
-        }
-        WM_LBUTTONDOWN if active || on_title => {
-            event(|m, env| m.press(x, y, env));
-            true
-        }
-        WM_LBUTTONUP if active => {
-            event(|m, env| m.release(x, y, env));
-            true
-        }
-        // The right button closes the menus from outside them.
-        WM_RBUTTONDOWN if active => {
-            if with(|g| matches!(g.m.at(x, y), At::Bar | At::Outside)) == Some(true) {
-                cancel();
-            }
-            true
-        }
-        WM_RBUTTONUP => active,
-        _ => false,
-    }
-}
-
-/// The pointer left the main window.
-pub fn leave() {
-    event(|m, _| {
-        m.leave();
-        Effects::default()
-    });
-}
-
-/// Closes the menus: the capture or the activation went elsewhere, or
-/// the window is about to change under them.
-pub fn cancel() {
-    event(|m, _| {
-        if m.active {
-            m.cancel();
-        }
-        Effects::stop()
-    });
-}
-
-/// The main window lost the mouse capture to `to`.
-pub fn capture_changed(to: HWND) {
-    if with(|g| g.m.active && to != g.main) == Some(true) {
-        cancel();
-    }
-}
-
-/// The submenu delay's timer fired.
-pub fn timer() {
-    event(|m, env| m.timer(env));
-}
-
-/// `WM_KEYDOWN` or `WM_SYSKEYDOWN` in the main window. Returns whether
-/// the menus took it: F10 without Shift always, and every key while the
-/// menus are active. Otherwise Alt's press goes on to the default
-/// handler, and its release ([`key_up`]) gives the bar the focus.
-pub fn key_down(vk: u16, lp: LPARAM) -> bool {
-    let repeat = lp.0 & (1 << 30) != 0;
-    let Some(active) = with(|g| {
-        if vk != VK_MENU.0 {
-            g.alt_tap = false;
-        } else if !repeat {
-            g.alt_tap = true;
-        }
-        g.m.active
-    }) else {
-        return false;
-    };
-    if vk == VK_MENU.0 {
-        return active;
-    }
-    // Shift+F10 is the context menu's key.
-    // SAFETY: reads this thread's keyboard state.
-    let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
-    if vk == VK_F10.0 && !shift {
-        if !repeat && (active || !busy()) {
-            event(|m, _| {
-                m.toggle();
-                Effects::stop()
-            });
-        }
-        return true;
-    }
-    if !active {
-        return false;
-    }
-    let k = match vk {
-        _ if vk == VK_LEFT.0 => Key::Left,
-        _ if vk == VK_RIGHT.0 => Key::Right,
-        _ if vk == VK_UP.0 => Key::Up,
-        _ if vk == VK_DOWN.0 => Key::Down,
-        _ if vk == VK_RETURN.0 => Key::Enter,
-        _ if vk == VK_ESCAPE.0 => Key::Escape,
-        // Letters arrive again as characters.
-        _ => return true,
-    };
-    event(|m, env| m.key(k, env));
-    true
-}
-
-/// `WM_KEYUP` or `WM_SYSKEYUP` in the main window: Alt let go with no
-/// other key or button since gives the bar the focus, or takes it away.
-/// Returns whether the menus took it; they take Alt's and F10's releases,
-/// so the default handler does not start its own menu loop.
-pub fn key_up(vk: u16) -> bool {
-    if vk == VK_F10.0 {
-        return true;
-    }
-    if vk != VK_MENU.0 {
-        return false;
-    }
-    if with(|g| std::mem::take(&mut g.alt_tap)) == Some(true) && (active() || !busy()) {
-        event(|m, _| {
-            m.toggle();
-            Effects::stop()
-        });
-    }
-    true
-}
-
-/// `WM_CHAR` (`sys` false) or `WM_SYSCHAR` (Alt held) in the main window.
-/// Returns whether the menus took it: while they are active every
-/// character is a mnemonic; with Alt, a title's mnemonic opens its menu.
-/// Alt+Space is left to the system menu.
-pub fn char(unit: u16, sys: bool) -> bool {
-    let Some(c) = char::from_u32(u32::from(unit)) else { return false };
-    if active() {
-        event(|m, env| m.key(Key::Char(c), env));
-        return true;
-    }
-    if !sys || c == ' ' || unit < 0x20 || busy() {
-        return false;
-    }
-    let mut opened = false;
-    event(|m, env| {
-        opened = m.open_by_mnemonic(c, env);
-        Effects::stop()
-    });
-    opened
-}
-
-/// Another window of ours holds the mouse: a stroke or a scroll-bar
-/// press is under way, which the menus would cut short.
-fn busy() -> bool {
-    let Some(main) = with(|g| g.main) else { return true };
-    // SAFETY: no arguments.
-    let c = unsafe { GetCapture() };
-    !c.is_invalid() && c != main
-}
-
-/// `WM_SYSCOMMAND` with `SC_KEYMENU`, which Windows sends for Alt, F10 and
-/// Alt+letter when they reach the default handler. Returns whether the
-/// menus took it; Alt+Space (the system menu) they leave.
-pub fn keymenu(lp: LPARAM) -> bool {
-    match lp.0 {
-        0 => {
-            event(|m, _| {
-                m.toggle();
-                Effects::stop()
-            });
-            true
-        }
-        0x20 => false,
-        c => char(c as u16, true),
     }
 }
 
 /// Draws the menu bar into `buf`, over `r`, when `dirty` touches it.
-pub fn paint_bar(buf: &mut Backbuffer, r: RECT, t: &Theme, dirty: RECT) {
+pub fn paint_bar(buf: &mut Backbuffer, m: &Menus, font: HFONT, r: RECT, t: &Theme, dirty: RECT) {
     if !intersects(&r, &dirty) {
         return;
     }
-    with(|g| {
-        let m = &g.m;
-        let s = m.scale().max(1);
-        if let Some(mut canvas) = buf.canvas() {
-            let mut p = Painter::new(&mut canvas, s, t);
-            p.fill(r, t.menu);
-            for i in 0..m.titles.len() {
-                let b = m.title_box(i);
-                match m.look(i) {
-                    Look::Flat => {}
-                    Look::Raised => p.ring(b, t.hilight, t.shadow),
-                    Look::Sunken => p.ring(b, t.shadow, t.hilight),
-                }
-            }
+    let s = m.scale().max(1);
+    let Some(mut canvas) = buf.canvas() else { return };
+    let mut p = Painter::new(&mut canvas, s, t);
+    p.fill(r, t.menu);
+    for i in 0..m.titles.len() {
+        let b = m.title_box(i);
+        match m.look(i) {
+            Look::Flat => {}
+            Look::Raised => p.ring(b, t.hilight, t.shadow),
+            Look::Sunken => p.ring(b, t.shadow, t.hilight),
         }
-        let dc = buf.dc();
-        // SAFETY: our memory DC; the font outlives the paint.
-        unsafe {
-            SelectObject(dc, g.font.into());
-            SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, colorref(t.menu_text));
-        }
-        for i in 0..m.titles.len() {
-            let b = m.title_box(i);
-            // An open menu's title moves down and right with its bevel.
-            let d = if m.look(i) == Look::Sunken { s } else { 0 };
-            let text = rc(b.left + TITLE_PAD * s + d, b.top + d, b.right + d, b.bottom + d);
-            draw_text(dc, title_label(i), text, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-        }
-    });
-}
-
-/// Draws popup `hwnd` from the menu state and hands the whole picture to
-/// DWM: a layered window keeps the last one it was given, so this runs
-/// whenever the popup changes, in place of a WM_PAINT.
-fn present_popup(hwnd: HWND) {
-    with(|g| {
-        let Some(&(id, _, _)) = g.shown.windows.iter().find(|w| w.1 == hwnd) else { return };
-        let Some(p) = g.m.popups.iter().find(|p| p.id == id) else { return };
-        let t = g.shared.theme();
-        g.buf.reserve(p.geom.w, p.geom.h);
-        draw_popup(&mut g.buf, p, t, g.m.scale().max(1), g.font);
-        let size = SIZE { cx: p.geom.w, cy: p.geom.h };
-        let from = POINT::default();
-        // SAFETY: our layered popup. GdiFlush finishes the text GDI drew
-        // into the buffer, whose bitmap is at least `size` and is read
-        // from its top left; ULW_OPAQUE takes no blend, and leaving the
-        // destination out keeps the window where it is.
-        unsafe {
-            let _ = GdiFlush();
-            let _ = UpdateLayeredWindow(
-                hwnd,
-                None,
-                None,
-                Some(&size),
-                Some(g.buf.dc()),
-                Some(&from),
-                COLORREF(0),
-                None,
-                ULW_OPAQUE,
-            );
-        }
-    });
-}
-
-extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    match msg {
-        // A layered window's picture comes from present_popup; a paint
-        // request is only validated.
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            // SAFETY: `ps` is a local; EndPaint pairs BeginPaint.
-            unsafe {
-                let _ = BeginPaint(hwnd, &mut ps);
-                let _ = EndPaint(hwnd, &ps);
-            }
-        }
-        WM_ERASEBKGND => return LRESULT(1),
-        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP => {
-            mouse(hwnd, msg, lp);
-        }
-        WM_SETCURSOR => {
-            // SAFETY: a system cursor.
-            unsafe { SetCursor(LoadCursorW(None, IDC_ARROW).ok()) };
-            return LRESULT(1);
-        }
-        // SAFETY: the default handler, with the message as received.
-        _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
-    LRESULT(0)
+    for i in 0..m.titles.len() {
+        let b = m.title_box(i);
+        // An open menu's title moves down and right with its bevel.
+        let d = if m.look(i) == Look::Sunken { s } else { 0 };
+        let text = rc(b.left + TITLE_PAD * s + d, b.top + d, b.right + d, b.bottom + d);
+        canvas.text(text, title_label(i), font, t.menu_text, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    }
 }
 
 #[cfg(test)]
