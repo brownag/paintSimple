@@ -29,6 +29,7 @@ mod text;
 mod timing;
 mod uitext;
 mod widgets;
+mod window;
 
 fn main() {
     let _ = args::parse();
