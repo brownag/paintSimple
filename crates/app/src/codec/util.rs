@@ -120,7 +120,8 @@ pub fn scale_to_8(v: u32, bits: u32) -> u8 {
             // into `bmp`'s pixel loop, is compiled (rustc 1.100, opt-level
             // 1) with its trip count's division hoisted to where `bits`
             // can be 0, and the process dies of a division by zero;
-            // `bmp`'s `sixteen_bit_565_bitmaps_decode` guards it.
+            // `bmp`'s `sixteen_bit_565_bitmaps_decode` runs that case,
+            // which rustc 1.99.1 on Linux compiles correctly either way.
             let mut out = v << (32 - bits);
             let mut filled = bits;
             while filled < 8 {

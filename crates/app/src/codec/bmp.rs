@@ -620,8 +620,8 @@ mod tests {
         assert_eq!(p.pixels, vec![0x88FF_0000 | 0xFF, 0x0000_FF00]);
     }
 
-    /// 5-6-5 masks leave the alpha mask empty, so `scale_to_8` gets 0 bits
-    /// inside the pixel loop (see its comment).
+    /// 5-6-5 masks leave the alpha mask empty: the case that the
+    /// miscompile described at `scale_to_8` kills.
     #[test]
     fn sixteen_bit_565_bitmaps_decode() {
         let (w, h) = (37u32, 5u32);
