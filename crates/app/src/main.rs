@@ -9,8 +9,10 @@
 
 mod args;
 mod art;
+mod chrome;
 mod codec;
 mod commands;
+mod scrollbar;
 mod settings;
 mod shared;
 mod sys;
