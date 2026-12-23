@@ -1,6 +1,8 @@
 # paintSimple
 
-A native, Windows-only replacement for Microsoft Paint: Windows 98-style, self-drawn UI, Rust on raw Win32 through Microsoft's `windows` crate, no GUI framework.
+A native replacement for Microsoft Paint for Windows, Linux and macOS: Windows 98-style, self-drawn UI, Rust, one SDL3 shell ([research/portability.md](research/portability.md)), no GUI framework.
+
+**This branch (`cross-platform`) has no window until cross-platform milestone 3** (PLAN.md, Milestones): the shell is being converted module by module, and `main.rs` lists only the modules converted so far. SDL3 is not linked yet. The working Win32 program is on `master`; "Running it in tests" and the release steps below apply there.
 
 - [PLAN.md](PLAN.md) holds the decisions, architecture, scope and milestones. Read it before any work; a change to a decision goes there, with its reason.
 - [research/](research/) holds the evidence behind the plan, one topic per file; [research/jspaint-map.md](research/jspaint-map.md) maps jspaint's code with `file:line` references.
@@ -10,8 +12,8 @@ A native, Windows-only replacement for Microsoft Paint: Windows 98-style, self-d
 ## Layout
 
 - `crates/core` (`paint-core`): document, view geometry, coverage masks, rasterisers, fills, brushes, undo history, software rendering. `#![forbid(unsafe_code)]`; everything in it runs under `cargo test`.
-- `crates/gdi-oracle`: test-only; draws through GDI into a DIB section and compares paint-core's rasterisers with it, pixel for pixel and path vertex for vertex. The million-case runs: `cargo test --release -p gdi-oracle --tests -- --ignored --nocapture`. [research/gdi-raster.md](research/gdi-raster.md) records the GDI rules and Paint's pen choices.
-- `crates/app` (`paintsimple`, builds `paintSimple.exe`): the Win32 shell. Every `unsafe` block carries a `// SAFETY:` comment; clippy enforces it.
+- `crates/gdi-oracle`: test-only and Windows-only (an empty crate elsewhere); draws through GDI into a DIB section and compares paint-core's rasterisers with it, pixel for pixel and path vertex for vertex. The million-case runs: `cargo test --release -p gdi-oracle --tests -- --ignored --nocapture`. [research/gdi-raster.md](research/gdi-raster.md) records the GDI rules and Paint's pen choices.
+- `crates/app` (`paintsimple`, builds `paintSimple.exe`): the shell, moving from Win32 to SDL3. Every `unsafe` block carries a `// SAFETY:` comment; clippy enforces it.
 - `installer`: the Inno Setup script; `tools/release.py` compiles it.
 - `tools/harness` (`psh`): start-up, click-to-photon and command timing, for paintSimple or any program. A cargo project of its own, built from its folder; its README has the commands.
 - `tools/bench`: the comparison with Windows 11 Paint and jspaint that [research/measurements.md](research/measurements.md) records: its pictures, opening each program in place, the set-up clicks and keys. Its README is the recipe. All of it is real input (`SendInput`), so it runs only when nobody is using the PC.
@@ -28,7 +30,7 @@ cargo build --release
 cargo fmt --all -- --check; cargo clippy --workspace --all-targets -- -D warnings; cargo test --workspace
 ```
 
-Build traps on this PC: `.cargo/config.toml` pins `VCToolsVersion = "14.44.35207"` (otherwise cargo links with v145) and the static CRT, and the manifest goes in through `crates/app/app.rc`. `py -3 research/probes/pe_info.py target/release/paintSimple.exe` shows the linker version and imports: expect 14.44 and no `VCRUNTIME140.dll`.
+On Windows, `.cargo/config.toml` links the CRT statically (x64 and ARM64), and the manifest goes in through `crates/app/app.rc`. `py -3 research/probes/pe_info.py target/release/paintSimple.exe` shows the imports: expect no `VCRUNTIME140.dll`.
 
 An executable for other people comes from `py -3 tools/release.py`, never from a plain `cargo build --release`, which leaves crate source paths holding the Windows user name in it. The script maps them away, builds into `target/dist`, fails if the executable still holds a local path, and makes a release's two downloads from it: the installer ([installer/paintSimple.iss](installer/paintSimple.iss), Inno Setup 7) and the portable zip. `py -3 tools/installer_test.py` then tries both, under a name and a registry key of their own that leave an installed paintSimple alone: run it after a change to the installer, the data folder or Explorer's entries. A release is prepared with the `/release` skill ([.claude/skills/release/SKILL.md](.claude/skills/release/SKILL.md)), run by hand: [CHANGELOG.md](CHANGELOG.md)'s `Unreleased` section collects the user-visible changes between releases, and `.claude/releases/<version>/` keeps the notes as Claude delivered them, which the next release compares with what the owner published.
 
