@@ -7,6 +7,8 @@
 //! its colour bytes are no longer white. GDI zeroes the alpha byte of the
 //! pixels it writes, so only the colour bytes are compared.
 
+#![cfg(windows)]
+
 use paint_core::{Mask, Rect};
 use windows::Win32::Foundation::{COLORREF, POINT};
 use windows::Win32::Graphics::Gdi::{

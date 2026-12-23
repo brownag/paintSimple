@@ -1,5 +1,7 @@
 //! One-pixel lines against GDI's `LineTo` with a cosmetic pen.
 
+#![cfg(windows)]
+
 mod common;
 
 use common::{MILLION, cases};

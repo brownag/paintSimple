@@ -3,6 +3,8 @@
 //! into. These compare vertices exactly, which the pixel tests in
 //! `shapes.rs` only sample.
 
+#![cfg(windows)]
+
 mod common;
 
 use common::{MILLION, cases, figures, tidy};

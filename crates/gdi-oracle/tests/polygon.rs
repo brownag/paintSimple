@@ -1,5 +1,7 @@
 //! Polygon fills (no pen) against GDI's `Polygon`, both fill modes.
 
+#![cfg(windows)]
+
 mod common;
 
 use common::{MILLION, cases};

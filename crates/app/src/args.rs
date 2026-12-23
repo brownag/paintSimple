@@ -1,5 +1,5 @@
-//! Command-line options: a file to open, the installer's two options for
-//! Explorer's entries, and options for tests and the measurement harness: window placement without activation, a fixed
+//! Command-line options: a file to open, and options for tests and the
+//! measurement harness: window placement without activation, a fixed
 //! presenter, a timing log, a settings folder of their own and unattended
 //! message boxes.
 
@@ -14,14 +14,6 @@ pub enum Presenter {
     Gdi,
     /// The swap chain only; nothing is drawn before it is ready.
     Flip,
-}
-
-/// What the installer runs the program for; it then exits without showing
-/// anything.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExplorerEntries {
-    Add,
-    Remove,
 }
 
 #[derive(Clone, Debug)]
@@ -58,11 +50,6 @@ pub struct Args {
     /// Without `--data-dir`, a `data` folder beside the executable is taken
     /// ([`portable_dir`]).
     pub data_dir: Option<PathBuf>,
-    /// `--add-to-explorer` or `--remove-from-explorer`.
-    pub explorer: Option<ExplorerEntries>,
-    /// For tests of those two: a key under HKCU that stands in for the
-    /// places Explorer reads (see `integration::from_command_line`).
-    pub registry_root: Option<String>,
     /// No message box or file dialog shows: `files` answers them from
     /// queues that `WM_COPYDATA` commands fill (see `files::test_command`).
     pub unattended: bool,
@@ -87,8 +74,6 @@ pub fn parse() -> Args {
         timing_log: None,
         file: None,
         data_dir: None,
-        explorer: None,
-        registry_root: None,
         unattended: false,
     };
     // Paths keep what Windows passed, which need not be valid Unicode;
@@ -132,9 +117,6 @@ pub fn parse() -> Args {
             "--timing-log" => a.timing_log = it.next().map(PathBuf::from),
             "--data-dir" => a.data_dir = it.next().map(PathBuf::from),
             "--unattended" => a.unattended = true,
-            "--add-to-explorer" => a.explorer = Some(ExplorerEntries::Add),
-            "--remove-from-explorer" => a.explorer = Some(ExplorerEntries::Remove),
-            "--registry-root" => a.registry_root = text(it.next()),
             s if !s.starts_with("--") && a.file.is_none() => a.file = Some(PathBuf::from(&raw)),
             _ => {}
         }
