@@ -34,6 +34,21 @@ On Windows, `.cargo/config.toml` links the CRT statically (x64 and ARM64), and t
 
 An executable for other people comes from `py -3 tools/release.py`, never from a plain `cargo build --release`, which leaves crate source paths holding the Windows user name in it. The script maps them away, builds into `target/dist`, fails if the executable still holds a local path, and makes a release's two downloads from it: the installer ([installer/paintSimple.iss](installer/paintSimple.iss), Inno Setup 7) and the portable zip. `py -3 tools/installer_test.py` then tries both, under a name and a registry key of their own that leave an installed paintSimple alone: run it after a change to the installer, the data folder or Explorer's entries. A release is prepared with the `/release` skill ([.claude/skills/release/SKILL.md](.claude/skills/release/SKILL.md)), run by hand: [CHANGELOG.md](CHANGELOG.md)'s `Unreleased` section collects the user-visible changes between releases, and `.claude/releases/<version>/` keeps the notes as Claude delivered them, which the next release compares with what the owner published.
 
+**Linux.** SDL is built from its own source. On Ubuntu that needs (the list follows SDL's `docs/README-linux.md`, less what the parts switched off need; not yet tried on a fresh system):
+
+```bash
+sudo apt-get install build-essential cmake pkg-config libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev libdbus-1-dev
+```
+
+Optional, each adding what SDL can use: `libdecor-0-dev` (window borders under GNOME), `libibus-1.0-dev` (input through IBus), `libgl1-mesa-dev`, `libdrm-dev libgbm-dev` (running with no display server), `libfribidi-dev libthai-dev`, `liburing-dev`. SDL takes what it finds when it is configured, so after installing one, `cargo clean -p sdl3-sys`.
+
+**Windows from Linux.** The cross-build needs `cmake`, `g++-mingw-w64-x86-64` and `rustup target add x86_64-pc-windows-gnu`, and its tests need `wine`:
+
+```bash
+python3 tools/windows_build.py          # the release .exe, checked for imports and local paths
+python3 tools/windows_build.py --test   # the unit tests under Wine, in a prefix of their own
+```
+
 To prove a new test fails, `py -3 tools/break_check.py <file> <old> <new> -- <cargo test arguments>` breaks the line it guards, runs it and restores the file byte for byte. After a change to a `Cargo.toml` or `Cargo.lock`, `py -3 tools/notices_check.py` fails when [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) misses a crate linked in, and `py -3 tools/licences.py` writes the crates' licence texts, which the About box shows, to [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt); `tools/release.py` refuses to build when either is out of date. `py -3 tools/descriptions.py list` writes every status-bar description to `descriptions.md` for rewording, and `apply` writes the reworded column back into the source.
 
 ## Running it in tests
