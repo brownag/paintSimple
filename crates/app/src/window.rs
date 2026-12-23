@@ -964,6 +964,14 @@ fn wait_for<T>(mut answer: impl FnMut() -> Option<T>) -> T {
     }
 }
 
+/// Where a file window starts, as SDL takes it. A folder ends in a
+/// separator, or SDL reads its last part as a file's name and opens the
+/// folder above it.
+fn start_at(path: &Path) -> CString {
+    let path = if path.is_dir() { path.join("") } else { path.to_path_buf() };
+    c_string(&path.to_string_lossy())
+}
+
 fn file_window(
     kind: SDL_FileDialogType,
     title: &str,
@@ -971,7 +979,7 @@ fn file_window(
     location: Option<&Path>,
 ) -> Option<(PathBuf, Option<usize>)> {
     let title = c_string(title);
-    let location = location.map(|p| c_string(&p.to_string_lossy()));
+    let location = location.map(start_at);
     let strings: Vec<(CString, CString)> =
         types.iter().map(|(name, pattern)| (c_string(name), c_string(&sdl_pattern(pattern)))).collect();
     let filters: Vec<SDL_DialogFileFilter> =
@@ -1077,6 +1085,10 @@ mod tests {
         for ht in [HTCLIENT, HTCLOSE, HTMAXBUTTON, HTSYSMENU, HTNOWHERE] {
             assert!(hit_result(ht) == SDL_HITTEST_NORMAL, "{ht}");
         }
+        let folder = std::env::temp_dir();
+        let start = |p: &Path| start_at(p).into_string().unwrap();
+        assert!(start(&folder).ends_with(std::path::MAIN_SEPARATOR));
+        assert!(start(&folder.join("no such file.png")).ends_with("no such file.png"));
         let r = |left, top, right, bottom| RECT { left, top, right, bottom };
         let c = clip(r(-5, 2, 20, 8), 10, 6).unwrap();
         assert_eq!((c.x, c.y, c.w, c.h), (0, 2, 10, 4));
@@ -1289,9 +1301,11 @@ mod tests {
     #[ignore = "opens a window: run it in a private sway"]
     fn shows_in_a_private_sway() {
         assert!(std::env::var_os("PAINTSIMPLE_PRIVATE_SWAY").is_some(), "not in a private sway");
-        // SAFETY: the script runs this test alone, before SDL starts. Without
-        // the session bus, no portal can put a window on the user's desktop.
-        unsafe { std::env::remove_var("DBUS_SESSION_BUS_ADDRESS") };
+        // SAFETY: the script runs this test alone, before SDL starts. An
+        // address that cannot be reached keeps any portal from putting a
+        // window on the user's desktop; with none set, libdbus finds the
+        // user's bus by itself.
+        unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", "disabled:") };
         open(&Options {
             title: "window test".to_string(),
             size: None,
