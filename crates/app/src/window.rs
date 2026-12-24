@@ -776,6 +776,7 @@ fn virtual_key(key: SDL_Keycode, num_lock: bool) -> Option<VIRTUAL_KEY> {
         SDLK_F4 => VK_F4,
         SDLK_F10 => VK_F10,
         SDLK_F11 => VK_F11,
+        SDLK_LALT | SDLK_RALT => VK_MENU,
         // `+` has a key of its own on some layouts and shares `=`'s on others.
         SDLK_PLUS | SDLK_EQUALS => VK_OEM_PLUS,
         SDLK_MINUS => VK_OEM_MINUS,
@@ -1488,6 +1489,7 @@ mod tests {
         assert_eq!(vk(SDLK_KP_4), None);
         assert_eq!(virtual_key(SDLK_KP_4, false), Some(VK_LEFT));
         assert_eq!(vk(SDLK_LSHIFT), None);
+        assert_eq!((vk(SDLK_LALT), vk(SDLK_RALT)), (Some(VK_MENU), Some(VK_MENU)));
         // `commands::accelerator` knows the codes by number.
         let ctrl = crate::commands::KeyMods { ctrl: true, shift: false, alt: false };
         let keys = [
