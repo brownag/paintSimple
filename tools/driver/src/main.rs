@@ -4,19 +4,23 @@
 //! what it started, however it ends. It never reads the desktop's
 //! `WAYLAND_DISPLAY`, `DISPLAY` or `SWAYSOCK`.
 //!
-//! Needs `sway`, `swaymsg`, `grim` and `Xwayland` installed.
+//! Needs `sway`, `swaymsg`, `grim` and `Xwayland` installed; `--wine` also
+//! `wine`.
 //!
 //! Commands, from this folder:
 //!
 //! ```text
 //! cargo run --release -- smoke --exe <paintSimple> [--backend wayland|x11] [--scale 1|1.8] [--size 1600x1000]
 //! cargo run --release -- tools --exe <paintSimple> [--backend wayland|x11] [--scale 1|1.8] [--only <scenario>]
+//! cargo run --release -- tools --wine --exe <paintSimple.exe> [--only <scenario>]
 //! cargo test
 //! ```
 //!
 //! `smoke` and `tools` without `--backend` or `--scale` run both of each, side
 //! by side. `tools` draws with every tool through the window and through
-//! `paint-core` and compares the saved pictures (`tools.rs`).
+//! `paint-core` and compares the saved pictures (`tools.rs`). `--wine` runs the
+//! Windows program under Wine, on X11 at scale 1, in a Wine prefix of the
+//! session's own.
 
 /// The program's own text renderer and fonts, for the direct run.
 #[path = "../../../crates/app/src/fonts.rs"]
@@ -36,7 +40,7 @@ use std::time::Instant;
 use session::{Backend, Session};
 
 const USAGE: &str = "usage: driver smoke|tools --exe <paintSimple> [--backend wayland|x11] [--scale S]\n\
-                     smoke: [--size WxH]; tools: [--only <scenario>]";
+                     smoke: [--size WxH]; tools: [--only <scenario>] [--wine]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -55,15 +59,32 @@ fn main() -> ExitCode {
     }
 }
 
-/// Runs `command` in a session of each backend and scale, side by side.
-fn sessions(command: &str, args: &[String]) -> Result<(), String> {
+/// What a command's options ask for.
+#[derive(Debug)]
+struct Options<'a> {
+    exe: PathBuf,
+    backends: Vec<Backend>,
+    scales: Vec<f64>,
+    size: (u32, u32),
+    only: Option<&'a str>,
+    wine: bool,
+}
+
+fn options<'a>(command: &str, args: &'a [String]) -> Result<Options<'a>, String> {
     let mut exe = None;
     let mut backends = vec![Backend::Wayland, Backend::X11];
     let mut scales = vec![1.0, 1.8];
     let mut size = (1600, 1000);
     let mut only = None;
+    let mut wine = false;
     let mut it = args.iter();
     while let Some(option) = it.next() {
+        // The one option with no value. Every command but `smoke` takes it:
+        // that one's checks are of the Linux program.
+        if option == "--wine" && command != "smoke" {
+            wine = true;
+            continue;
+        }
         let value = it.next().ok_or(USAGE)?;
         match option.as_str() {
             "--exe" => exe = Some(std::path::absolute(value).map_err(|e| e.to_string())?),
@@ -84,6 +105,22 @@ fn sessions(command: &str, args: &[String]) -> Result<(), String> {
         }
     }
     let exe: PathBuf = exe.ok_or(USAGE)?;
+    if wine {
+        // sway enlarges an X11 program's picture, so at any scale but 1 the
+        // screen could not be compared.
+        if args.iter().any(|a| a == "--backend") && backends != [Backend::X11]
+            || args.iter().any(|a| a == "--scale") && scales != [1.0]
+        {
+            return Err("--wine runs on X11 at scale 1".into());
+        }
+        (backends, scales) = (vec![Backend::X11], vec![1.0]);
+    }
+    Ok(Options { exe, backends, scales, size, only, wine })
+}
+
+/// Runs `command` in a session of each backend and scale, side by side.
+fn sessions(command: &str, args: &[String]) -> Result<(), String> {
+    let Options { exe, backends, scales, size, only, wine } = options(command, args)?;
     let started = Instant::now();
     let failed = std::thread::scope(|scope| {
         let runs: Vec<_> = backends
@@ -93,7 +130,7 @@ fn sessions(command: &str, args: &[String]) -> Result<(), String> {
                 let exe = &exe;
                 scope.spawn(move || {
                     if command == "tools" {
-                        let (failed, report) = tools::run(exe, backend, scale, only);
+                        let (failed, report) = tools::run(exe, backend, scale, wine, only);
                         print!("{report}");
                         return failed;
                     }
@@ -115,7 +152,7 @@ fn sessions(command: &str, args: &[String]) -> Result<(), String> {
 }
 
 fn smoke_one(exe: &Path, backend: Backend, scale: f64, size: (u32, u32)) -> Result<(), String> {
-    let mut session = Session::start(backend, scale, size)?;
+    let mut session = Session::start(backend, scale, size, false)?;
     let dir = session.dir().to_owned();
     let result = checks(&mut session, exe, size).map_err(|e| format!("{e}\n{}", session.logs()));
     drop(session);
@@ -244,6 +281,25 @@ fn ctrl_held(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wine_is_x11_at_scale_1() {
+        let args = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
+        for line in ["--wine --exe a", "--exe a --scale 1 --wine --backend x11"] {
+            let line = args(line);
+            let o = options("tools", &line).unwrap();
+            assert!(o.wine);
+            assert_eq!((o.backends, o.scales), (vec![Backend::X11], vec![1.0]));
+        }
+        for line in ["--wine --exe a --backend wayland", "--scale 1.8 --wine --exe a"] {
+            assert_eq!(options("tools", &args(line)).unwrap_err(), "--wine runs on X11 at scale 1");
+        }
+        assert!(options("smoke", &args("--wine --exe a")).is_err());
+        let line = args("--exe a");
+        let o = options("tools", &line).unwrap();
+        assert!(!o.wine);
+        assert_eq!((o.backends.len(), o.scales.len()), (2, 2));
+    }
 
     #[test]
     fn a_wayland_log_gives_the_pixels_back() {

@@ -294,6 +294,12 @@ impl Run<'_> {
             self.s.move_to(to)?;
             self.sent.moves += 1;
             self.pointer = Some(to);
+            // Windows merges the moves a program has not fetched yet, and a
+            // busy machine leaves them waiting longer than any pause would
+            // cover: the next is sent once this one has arrived.
+            if self.s.wine {
+                self.wait()?;
+            }
         }
         Ok(())
     }
@@ -690,11 +696,12 @@ impl Run<'_> {
                 // SDL throws away the first XInput2 scroll after the pointer
                 // enters the window, as the base of the next. Had it arrived,
                 // the zoom below would be wrong.
-                if !std::mem::replace(&mut self.wheeled, true) && self.s.backend == Backend::X11 {
+                // SDL on Windows keeps it.
+                if !std::mem::replace(&mut self.wheeled, true) && self.s.backend == Backend::X11 && !self.s.wine {
                     self.s.wheel(0, -1)?;
                 }
                 self.s.wheel(0, -notches)?;
-                self.sent.wheels += 1;
+                self.sent.wheels += self.wheel_events(notches);
                 self.s.set_mods(self.held_mods())?;
                 self.zoomed(View::ladder_step(seen.view.zoom_pct, notches))?;
             }
@@ -704,7 +711,7 @@ impl Run<'_> {
                     self.s.set_mods(input::SHIFT)?;
                 }
                 self.s.wheel(0, notches)?;
-                self.sent.wheels += 1;
+                self.sent.wheels += self.wheel_events(notches);
                 self.s.set_mods(self.held_mods())?;
                 let after = self.wait()?;
                 let (dx, dy) = (after.scroll.0 - seen.state.scroll.0, after.scroll.1 - seen.state.scroll.1);
@@ -719,6 +726,12 @@ impl Run<'_> {
             Step::Spray { from, to, button, size, colour } => self.spray(from, to, button, size, colour)?,
         }
         Ok(())
+    }
+
+    /// The wheel events the program counts for one turn of `notches`: under
+    /// Wine one a notch.
+    fn wheel_events(&self, notches: i32) -> u64 {
+        if self.s.wine { u64::from(notches.unsigned_abs()) } else { 1 }
     }
 
     /// The program's zoom is now `pct`; tells the direct editor.
@@ -912,7 +925,7 @@ fn short(step: &Step) -> String {
 }
 
 /// All scenarios (or those `only` names) in one session; a line for each.
-pub fn run(exe: &Path, backend: Backend, scale: f64, only: Option<&str>) -> (bool, String) {
+pub fn run(exe: &Path, backend: Backend, scale: f64, wine: bool, only: Option<&str>) -> (bool, String) {
     let name = format!("{backend:?} at {scale}");
     let started = Instant::now();
     let mut report = String::new();
@@ -922,7 +935,7 @@ pub fn run(exe: &Path, backend: Backend, scale: f64, only: Option<&str>) -> (boo
     {
         return (true, format!("{name}: no scenario is named {o}\n"));
     }
-    let mut session = match Session::start(backend, scale, (1600, 1000)) {
+    let mut session = match Session::start(backend, scale, (1600, 1000), wine) {
         Ok(s) => s,
         Err(e) => return (true, format!("{name}: FAILED: {e}\n")),
     };
