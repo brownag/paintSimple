@@ -1331,7 +1331,9 @@ fn show_anew_if_not_raised(own: Id) {
 /// sway it follows the pointer), so their keys and text are returned as
 /// `own`'s, and `own` gets [`Event::Focus`] only as the program as a whole
 /// loses the keyboard or gets it back. A press on another window raises `own`;
-/// if it has not the keyboard soon after, it is hidden and shown again.
+/// if it has not the keyboard soon after, it is hidden and shown again. That
+/// press is also returned as `own`'s, at (-1, -1), outside its client area, so
+/// that `own` can close what an outside press closes, such as an open list.
 ///
 /// Of the rest: input is dropped; another window's picture is shown again here;
 /// and all else, [`Event::Wake`] included, goes to [`set_idle`]'s function. A
@@ -1359,9 +1361,11 @@ pub fn wait_nested(own: Option<Id>, until: Option<Instant>) -> Vec<(Id, Event)> 
             }
         }
         match e {
-            Event::Button { down: true, .. } => {
+            Event::Button { button, down: true, clicks, mods, time, .. } => {
                 if let Some(own) = own {
                     raise_for_press(own);
+                    // Where it was in the other window means nothing to `own`.
+                    mine.push((own, Event::Button { button, down: true, clicks, x: -1, y: -1, mods, time }));
                 }
             }
             Event::Move { .. } | Event::Button { .. } | Event::Wheel { .. } | Event::Key { .. } | Event::Text(_) => {}
@@ -1631,8 +1635,9 @@ mod tests {
         let got = wait(None);
         assert_eq!(got.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [dialog, popup]);
 
-        // Under the dialog: its own and its popup's come back, the main
-        // window's input and request to close are dropped, the rest is idle's.
+        // Under the dialog: its own and its popup's come back, a press on the
+        // main window as a press outside the dialog, the main window's other
+        // input and request to close are dropped, the rest is idle's.
         IDLED.with(|i| i.take());
         push(SDL_Event { key: key(dialog) });
         push(SDL_Event { window: close_of(SDL_WindowID(popup.0)) });
@@ -1642,15 +1647,18 @@ mod tests {
             window: SDL_WindowEvent { r#type: SDL_EVENT_WINDOW_MOUSE_LEAVE, windowID: main, ..Default::default() },
         });
         let got = wait_nested(Some(dialog), None);
-        assert_eq!(got.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [dialog, popup]);
+        assert_eq!(got.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [dialog, popup, dialog]);
         assert_eq!(got[1].1, Event::Close);
+        let outside = |e: &Event| matches!(e, Event::Button { down: true, x: -1, y: -1, .. });
+        assert!(outside(&got[2].1), "{:?}", got[2].1);
         assert_eq!(IDLED.with(|i| i.take()), [(MAIN, Event::Leave)]);
         // A message box over the dialog: the dialog is now another window.
         let inner = open_dialog(dialog, "box", 20, 20, |_, _| HTCLIENT).unwrap();
         drain();
         push(SDL_Event { button: press(SDL_WindowID(dialog.0)) });
         push(SDL_Event { window: close_of(SDL_WindowID(dialog.0)) });
-        assert_eq!(wait_nested(Some(inner), Some(Instant::now())), []);
+        let got = wait_nested(Some(inner), Some(Instant::now()));
+        assert!(matches!(&got[..], [(id, e)] if *id == inner && outside(e)), "{got:?}");
         let until = Instant::now() + Duration::from_millis(30);
         while Instant::now() < until {
             assert_eq!(wait_nested(Some(inner), Some(until)), []);
