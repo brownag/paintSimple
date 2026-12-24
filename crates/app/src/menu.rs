@@ -2,17 +2,16 @@
 //! style and driven by the mouse and the keyboard as Windows 98's are.
 //!
 //! The bar is part of the main window's chrome (`chrome::Layout::menu_bar`).
-//! Each open menu is to be a popup window that never takes the activation,
-//! so the keyboard focus stays in the main window, which hands its keys
-//! here while the menus are active. While they are, the main window holds
-//! the mouse capture: a click anywhere else closes them and does nothing
-//! more, as in Windows.
+//! Each open menu is a popup window that never takes the keyboard, which
+//! stays with the main window; that hands its keys here while the menus
+//! are active. While they are, it hands them the mouse too: a click
+//! anywhere else closes them and does nothing more, as in Windows.
 //!
 //! [`Menus`] is the menu loop's state, pure and tested below. It works in
 //! the main window's client coordinates and asks an [`Env`] for item
 //! states, text widths and the room on screen. The rest of the module
-//! draws the bar and the menus; the popup windows, the input, the capture
-//! and the submenu timer come back with the window, in milestone 4.
+//! draws the bar and the menus and keeps the popup windows ([`Popups`]);
+//! `ui` gives it the input and keeps the submenu timer.
 //! Behaviour follows jspaint's os-gui `MenuBar.js` and Windows 98
 //! (research/jspaint-map.md section 1.5); sizes follow Paint 98's menu
 //! bar, measured on jspaint's `images/mspaint-win98-reference.png`,
@@ -23,6 +22,7 @@ use crate::commands::{self, Command, Item, MENUS};
 use crate::shared::Theme;
 use crate::sys::{DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, RECT};
 use crate::uitext::HFONT;
+use crate::window;
 
 // Sizes in pixels at 100%, times the UI scale.
 /// The menu bar's height, without the line under it.
@@ -126,16 +126,17 @@ pub fn recent_label(path: &str) -> String {
     if len(path) <= RECENT_LEN {
         return path.to_string();
     }
-    let parts: Vec<&str> = path.split('\\').collect();
+    let parts: Vec<&str> = path.split(std::path::is_separator).collect();
+    let sep = std::path::MAIN_SEPARATOR_STR;
     let name = parts[parts.len() - 1];
     // The root: a drive ("C:"), or a share ("\\server\share").
     let root = if path.starts_with("\\\\") { 4 } else { 1 };
     if parts.len() > root + 1 {
         let folders = &parts[root..parts.len() - 1];
         for keep in (0..folders.len()).rev() {
-            let mut s = parts[..root].join("\\") + "\\...\\";
+            let mut s = parts[..root].join(sep) + sep + "..." + sep;
             for f in &folders[folders.len() - keep..] {
-                s = s + f + "\\";
+                s = s + f + sep;
             }
             s += name;
             if len(&s) <= RECENT_LEN {
@@ -442,6 +443,27 @@ impl Menus {
             };
         }
         At::Outside
+    }
+
+    /// Whether client point `(x, y)` is on a title of the bar.
+    pub fn on_title(&self, x: i32, y: i32) -> bool {
+        matches!(self.at(x, y), At::Title(_))
+    }
+
+    /// Whether client point `(x, y)` is off every menu and title.
+    pub fn off_menus(&self, x: i32, y: i32) -> bool {
+        matches!(self.at(x, y), At::Bar | At::Outside)
+    }
+
+    /// Where the pointer is as the menus become active, if they have not
+    /// heard: the move a new popup under it brings is then not a move.
+    pub fn seed(&mut self, at: (i32, i32)) {
+        self.last.get_or_insert(at);
+    }
+
+    /// How every title looks, to see a change.
+    pub fn looks(&self) -> [Look; MENUS.len()] {
+        std::array::from_fn(|i| self.look(i))
     }
 
     fn title_with(&self, c: char) -> Option<usize> {
@@ -804,9 +826,81 @@ fn item_colors(t: &Theme, enabled: bool, hot: bool) -> (u32, Option<u32>) {
     }
 }
 
-/// Draws an open menu into `buf` at its top-left.
-fn draw_popup(buf: &mut Backbuffer, p: &Popup, t: &Theme, s: i32, font: HFONT) {
-    let (w, h) = (p.geom.w, p.geom.h);
+/// The popup windows that show the open menus.
+#[derive(Debug, Default)]
+pub struct Popups {
+    shown: Vec<Shown>,
+}
+
+#[derive(Debug)]
+struct Shown {
+    /// The [`Popup::id`] the window shows.
+    id: u64,
+    window: window::Id,
+    /// The highlight in its picture; `None` when the picture is stale.
+    hot: Option<Option<usize>>,
+}
+
+impl Popups {
+    /// Brings the windows in line with `m`: closes those of menus gone,
+    /// opens those of new ones and draws what changed. `origin` is the
+    /// corner of the menus' coordinates in main-window pixels. A menu is
+    /// moved to where the system really put its window.
+    pub fn sync(&mut self, m: &mut Menus, origin: (i32, i32), t: &Theme, font: HFONT) -> Result<(), String> {
+        let keep = self.shown.iter().zip(&m.popups).take_while(|(w, p)| w.id == p.id).count();
+        // The deepest first, as popups are closed.
+        while self.shown.len() > keep {
+            if let Some(w) = self.shown.pop() {
+                window::close_window(w.window);
+            }
+        }
+        for level in 0..m.popups.len() {
+            let p = &mut m.popups[level];
+            if level == self.shown.len() {
+                let r = p.rect();
+                let (x, y) = origin;
+                let window = window::open_popup(window::MAIN, rc(r.left + x, r.top + y, r.right + x, r.bottom + y))?;
+                self.shown.push(Shown { id: p.id, window, hot: None });
+            }
+            let shown = &mut self.shown[level];
+            let at = window::rect_of(shown.window);
+            (p.x, p.y) = (at.left - origin.0, at.top - origin.1);
+            if shown.hot != Some(p.hot) {
+                shown.hot = Some(p.hot);
+                let (w, h) = window::size_of(shown.window);
+                let mut buf = Backbuffer::new();
+                buf.reserve(w, h);
+                draw_popup(&mut buf, p, (w, h), t, m.s.max(1), font);
+                window::present_to(shown.window, buf.pixels().0, w, h, &[rc(0, 0, w, h)]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Closes every window.
+    pub fn close(&mut self) {
+        while let Some(w) = self.shown.pop() {
+            window::close_window(w.window);
+        }
+    }
+
+    /// The level of the menu that `window` shows, while that menu is open.
+    pub fn level(&self, m: &Menus, window: window::Id) -> Option<usize> {
+        let level = self.shown.iter().position(|w| w.window == window)?;
+        (m.popups.get(level)?.id == self.shown[level].id).then_some(level)
+    }
+
+    /// The picture of the menu at `level` is to be drawn again.
+    pub fn stale(&mut self, level: usize) {
+        if let Some(w) = self.shown.get_mut(level) {
+            w.hot = None;
+        }
+    }
+}
+
+/// Draws an open menu into `buf` at its top-left, over all of the window's
+/// `w` x `h` pixels, which may be a few more than the menu's.
+fn draw_popup(buf: &mut Backbuffer, p: &Popup, (w, h): (i32, i32), t: &Theme, s: i32, font: HFONT) {
     let row_h = |i: usize| p.geom.rows[i].1 - p.geom.rows[i].0;
     let Some(mut canvas) = buf.canvas() else { return };
     let mut pt = Painter::new(&mut canvas, s, t);
@@ -1005,6 +1099,18 @@ mod tests {
         assert_eq!(commands::mnemonic(&two[k].label), Some('1'));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn long_recent_paths_with_slashes_lose_their_outer_folders() {
+        let long = "/home/somebody/pictures/holidays/2024/beach.png";
+        assert_eq!(recent_label(long), "/.../holidays/2024/beach.png");
+        // A backslash is part of a name here.
+        let one = "/a\\very\\long\\name\\with\\backslashes.png";
+        assert_eq!(recent_label(one), &one[1..]);
+    }
+
+    // Backslashes separate folders on Windows only.
+    #[cfg(windows)]
     #[test]
     fn long_recent_paths_lose_their_outer_folders() {
         assert_eq!(recent_label(r"C:\Pictures\cat.png"), r"C:\Pictures\cat.png");

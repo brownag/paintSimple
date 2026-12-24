@@ -57,10 +57,7 @@ pub enum Command {
     BlendTransparency,
     // Extras.
     Theme(ThemeId),
-    LowLatency,
     ThemeBlank,
-    Integration,
-    HidePaintEdit,
     About,
     // Keyboard only: jspaint's Ctrl+, and Ctrl+., and Ctrl+[ and Ctrl+].
     RotateLeft,
@@ -195,20 +192,6 @@ const THEMES: &[Item] = &[
 
 const EXTRAS: &[Item] = &[
     Item::Submenu { label: "&Themes", items: THEMES, description: "Changes how paintSimple looks." },
-    cmd("&Low-Latency Drawing", "", Command::LowLatency, "Shows changes faster. Turn off on weaker machines."),
-    Item::Separator,
-    cmd(
-        "&Add To Explorer",
-        "",
-        Command::Integration,
-        "Adds or removes \"Edit with paintSimple\" in File Explorer's context menu.",
-    ),
-    cmd(
-        "&Hide \"Edit with Paint\"",
-        "",
-        Command::HidePaintEdit,
-        "Removes or adds back default \"Edit with Paint\" from File Explorer's menu.",
-    ),
     Item::Separator,
     cmd("A&bout paintSimple", "", Command::About, "Displays information about paintSimple."),
 ];

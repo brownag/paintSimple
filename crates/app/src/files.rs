@@ -56,7 +56,7 @@ use crate::{jobs, paths, ui};
 pub(crate) mod host {
     pub(crate) use crate::recovery::shut_down;
     pub(crate) use crate::ui::{
-        document_replaced, editor_do, low_latency, parts, refresh_status, theme, theme_blank, update_title, with_editor,
+        document_replaced, editor_do, parts, refresh_status, theme, theme_blank, update_title, with_editor,
     };
     pub(crate) use crate::window::{message_box, open_file, placement, save_file};
 }
@@ -108,10 +108,6 @@ pub(crate) mod host {
     }
 
     pub(crate) fn theme_blank() -> bool {
-        true
-    }
-
-    pub(crate) fn low_latency() -> bool {
         true
     }
 
@@ -942,7 +938,6 @@ fn current_settings() -> Option<(PathBuf, Settings)> {
     let (dir, placed_by_args) = with(|s| Some((s.settings_dir.clone()?, s.placed_by_args))).flatten()?;
     let mut s = settings::load(&dir);
     s.theme = host::theme();
-    s.low_latency = host::low_latency();
     s.theme_blank = host::theme_blank();
     let parts = host::parts();
     s.parts = Parts { fullscreen: false, ..parts };
