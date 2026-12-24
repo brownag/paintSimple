@@ -123,6 +123,12 @@ struct Reaper {
 
 impl Reaper {
     fn start(dir: &Path) -> Result<Self, String> {
+        // A copy of the driver whose `main` lacks the `reap` case runs the
+        // whole driver as its reaper, which starts a session and a reaper of
+        // its own, without end.
+        if std::env::args().nth(1).as_deref() == Some("reap") {
+            return Err("refusing to start a reaper from a reaper".into());
+        }
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut child = Command::new(exe)
             .arg("reap")
