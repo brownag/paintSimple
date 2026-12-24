@@ -17,11 +17,16 @@
 //! from the main window unless a click lands in a text field, and draw
 //! their caption active while the app is.
 //!
-//! Work that needs a window, or calls into the rest of the app (capturing
-//! the pointer, opening the drop-down list, applying a dialog's choice, a
-//! nested message box), is queued as an [`Op`] for the window code.
+//! A [`Panel`] takes [`window::Event`]s in its own pixels and calls no
+//! window function itself: work that needs a window, or calls into the rest
+//! of the app (opening the drop-down list, applying a dialog's choice, a
+//! nested message box), is queued as an [`Op`] for [`run_ops`]. So a panel
+//! need not own a window. [`modal`] gives a dialog one.
 
 use std::any::Any;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use paint_core::Rect;
 
@@ -29,15 +34,18 @@ use crate::art::Sprite;
 use crate::commands::mnemonic;
 use crate::draw::{
     self, ARROW_DOWN, Align, CAPTION_BUTTON, CHECK_SIZE, Caption, Fonts, Glyph, Painter, RADIO_SIZE,
-    SMALL_CAPTION_BUTTON, contains, height, inset, offset, rc, scaled, width, xywh,
+    SMALL_CAPTION_BUTTON, Surface, contains, height, inset, offset, rc, scaled, width, xywh,
 };
+use crate::shared::Theme;
 use crate::sys::{
     DT_END_ELLIPSIS, DT_LEFT, DT_NOCLIP, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HTBOTTOM, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND, RECT, VIRTUAL_KEY, VK_BACK, VK_DELETE, VK_DOWN,
-    VK_END, VK_ESCAPE, VK_F4, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB,
-    VK_UP,
+    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, RECT, VIRTUAL_KEY, VK_BACK,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F4, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
+use crate::testing;
 use crate::widgets::{Filter, ScrollBar, ScrollPart, TextField};
+use crate::window::{self, MouseButton, Pointer, SystemPointer};
 
 pub const IDOK: u32 = 1;
 pub const IDCANCEL: u32 = 2;
@@ -49,6 +57,10 @@ const COMBO_BUTTON: i32 = 16;
 /// The text box's left margin inside an edit box's border, at 100%.
 const TEXT_MARGIN: i32 = 2;
 const ARROW_UP: [&str; 4] = ["...k...", "..kkk..", ".kkkkk.", "kkkkkkk"];
+/// How long the caret stays on, and off: Windows' default.
+const BLINK: Duration = Duration::from_millis(530);
+/// Lines a wheel notch scrolls.
+const WHEEL_LINES: f32 = 3.0;
 
 /// A panel's kind of window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -325,6 +337,23 @@ impl Control {
         self
     }
 
+    /// An edit box's or combo box's text, or another control's label.
+    pub fn shown_text(&self) -> String {
+        match &self.kind {
+            Kind::Edit { field, .. } | Kind::Combo { field, .. } => field.text(),
+            _ => self.text.clone(),
+        }
+    }
+
+    /// A check box, radio button or toggle that is on.
+    pub fn is_checked(&self) -> bool {
+        let kind = &self.kind;
+        matches!(
+            kind,
+            Kind::Check { checked: true } | Kind::Radio { checked: true, .. } | Kind::Toggle { on: true, .. }
+        )
+    }
+
     fn interactive(&self) -> bool {
         !matches!(self.kind, Kind::Label { .. } | Kind::Group | Kind::Separator | Kind::Image(_))
     }
@@ -406,7 +435,8 @@ pub trait Logic: AsAny {
 
 /// A panel's controls, focus and layout.
 pub struct Form {
-    pub hwnd: HWND,
+    /// The window the panel is in.
+    pub hwnd: window::Id,
     /// The UI scale.
     pub s: i32,
     pub controls: Vec<Control>,
@@ -420,7 +450,7 @@ pub struct Form {
 impl Form {
     pub fn new(controls: Vec<Control>, s: i32) -> Self {
         Self {
-            hwnd: HWND::default(),
+            hwnd: window::MAIN,
             s,
             controls,
             focus: None,
@@ -444,11 +474,7 @@ impl Form {
 
     /// An edit box's or combo box's text, or another control's label.
     pub fn text(&self, id: u32) -> String {
-        match self.get(id).map(|c| (&c.kind, &c.text)) {
-            Some((Kind::Edit { field, .. } | Kind::Combo { field, .. }, _)) => field.text(),
-            Some((_, t)) => t.clone(),
-            None => String::new(),
-        }
+        self.get(id).map(Control::shown_text).unwrap_or_default()
     }
 
     /// The text as a number, if it is one.
@@ -469,10 +495,7 @@ impl Form {
     }
 
     pub fn checked(&self, id: u32) -> bool {
-        matches!(
-            self.get(id).map(|c| &c.kind),
-            Some(Kind::Check { checked: true } | Kind::Radio { checked: true, .. } | Kind::Toggle { on: true, .. })
-        )
+        self.get(id).is_some_and(Control::is_checked)
     }
 
     /// Checks or clears a check box, radio button or toggle; checking a
@@ -772,21 +795,20 @@ enum Press {
 
 /// A combo box's open drop-down list.
 struct Drop {
-    hwnd: HWND,
+    /// The popup showing it, once there is one.
+    window: Option<window::Id>,
     ctl: usize,
     hover: Option<usize>,
     bar: ScrollBar,
     line: i32,
-    /// The list's size in pixels.
-    size: (i32, i32),
+    /// Where the list is, in the panel's pixels.
+    rect: RECT,
     /// The thumb held: position and pointer y it started at.
     thumb: Option<(i32, i32)>,
 }
 
 /// Work that runs after a panel's state is released.
 enum Op {
-    Capture,
-    Release,
     OpenDrop(usize),
     CloseDrop,
     Close,
@@ -794,8 +816,6 @@ enum Op {
     /// Gives activation back to the main window: Esc in a tool window.
     ReturnFocus,
     Resize,
-    Caret(bool),
-    Repaint(HWND),
 }
 
 struct Panel {
@@ -815,7 +835,13 @@ struct Panel {
     caret_on: bool,
     /// The client area's size in pixels.
     size: (i32, i32),
-    // ponytail: this panel only; SDL's clipboard in milestone 4
+    /// When the caret next turns on or off.
+    blink: Instant,
+    /// The part of a line the wheel has turned and not yet scrolled.
+    wheel: f32,
+    /// Alt was held at the last key: what is typed with it is a mnemonic.
+    alt: bool,
+    // ponytail: this panel only; SDL's clipboard in milestone 5
     clipboard: String,
 }
 
@@ -824,6 +850,50 @@ fn scale_for(dpi: u32) -> i32 {
 }
 
 impl Panel {
+    /// A panel at `dpi`, with the focus on the control `focus` names, else on
+    /// the first tab stop.
+    fn new(spec: Spec, controls: Vec<Control>, focus: Option<u32>, logic: Box<dyn Logic>, dpi: u32) -> Self {
+        let mut p = Panel {
+            form: Form::new(controls, scale_for(dpi)),
+            spec,
+            logic,
+            active: true,
+            has_focus: true,
+            press: None,
+            key_press: None,
+            drop: None,
+            ops: Vec::new(),
+            done: false,
+            caret_on: true,
+            size: (0, 0),
+            blink: Instant::now() + BLINK,
+            wheel: 0.0,
+            alt: false,
+            clipboard: String::new(),
+        };
+        p.set_scale(dpi);
+        match focus.and_then(|id| p.form.index(id)) {
+            Some(i) => p.form.focus_select(i),
+            None => {
+                if p.form.controls.iter().any(|c| !c.no_focus && c.interactive()) {
+                    p.form.tab(false);
+                }
+            }
+        }
+        p
+    }
+
+    /// The scale, fonts and size for `dpi`, laid out.
+    fn set_scale(&mut self, dpi: u32) {
+        let s = scale_for(dpi);
+        self.form.s = s;
+        // The layouts are made for 96 dots per scale step: text at a higher
+        // real dpi (120 at 1.25, where the scale is 1) would not fit its boxes.
+        self.form.fonts = draw::fonts(dpi.min(96 * s as u32));
+        self.size = Panel::window_size(self.spec.style, self.spec.size, s);
+        self.layout();
+    }
+
     fn s(&self) -> i32 {
         self.form.s
     }
@@ -949,7 +1019,6 @@ impl Panel {
         }
         if self.spec.can_close && contains(&self.close_rect(), x, y) {
             self.press = Some(Press::Close(true));
-            self.ops.push(Op::Capture);
             return;
         }
         let Some(i) = self.hit_control(x, y) else { return };
@@ -964,7 +1033,6 @@ impl Panel {
             Kind::Button { .. } | Kind::Check { .. } | Kind::Radio { .. } | Kind::Toggle { .. } => {
                 self.take_focus(i);
                 self.press = Some(Press::Control(i, true));
-                self.ops.push(Op::Capture);
             }
             Kind::Combo { editable, .. } if !*editable || contains(&self.form.combo_button(i), x, y) => {
                 self.take_focus(i);
@@ -978,7 +1046,6 @@ impl Panel {
                 }
                 self.form.fix_scroll(i);
                 self.press = Some(Press::Text(i));
-                self.ops.push(Op::Capture);
             }
             Kind::List { .. } => {
                 self.take_focus(i);
@@ -997,7 +1064,6 @@ impl Panel {
                     self.list_pick(i, y, lines, line, double);
                     self.press = Some(Press::Rows(i));
                 }
-                self.ops.push(Op::Capture);
             }
             Kind::Custom { .. } => {
                 self.take_focus(i);
@@ -1005,7 +1071,6 @@ impl Panel {
                 let m = if double { Mouse::DoubleClick } else { Mouse::Down };
                 self.fire(id, Event::Mouse(m, x - r.left, y - r.top));
                 self.press = Some(Press::Custom(i));
-                self.ops.push(Op::Capture);
             }
             _ => {}
         }
@@ -1076,7 +1141,6 @@ impl Panel {
 
     fn mouse_up(&mut self, x: i32, y: i32) {
         let Some(press) = self.press.take() else { return };
-        self.ops.push(Op::Release);
         match press {
             Press::Close(true) => self.cancel(),
             Press::Control(i, true) => self.activate(i),
@@ -1089,11 +1153,10 @@ impl Panel {
         }
     }
 
-    fn wheel(&mut self, x: i32, y: i32, delta: i32) {
+    fn wheel(&mut self, x: i32, y: i32, lines: i32) {
         let Some(i) = self.hit_control(x, y) else { return };
-        let steps = -delta / 40;
         if let Kind::List { bar, .. } = &mut self.form.controls[i].kind {
-            bar.set_pos(bar.pos + steps);
+            bar.set_pos(bar.pos + lines);
         }
     }
 
@@ -1433,21 +1496,19 @@ impl Panel {
             let to = to.clamp(0, n - 1);
             d.hover = Some(to as usize);
             d.bar.show(to);
-            self.ops.push(Op::Repaint(d.hwnd));
         }
         true
     }
 
     fn drop_jump(&mut self, ch: char) {
         let Some(d) = &self.drop else { return };
-        let (i, cur, hwnd) = (d.ctl, d.hover, d.hwnd);
+        let (i, cur) = (d.ctl, d.hover);
         let Kind::Combo { items, .. } = &self.form.controls[i].kind else { return };
         if let Some(k) = jump(items, cur, ch)
             && let Some(d) = &mut self.drop
         {
             d.hover = Some(k);
             d.bar.show(k as i32);
-            self.ops.push(Op::Repaint(hwnd));
         }
     }
 
@@ -1465,7 +1526,7 @@ impl Panel {
     fn drop_mouse(&mut self, m: Mouse, x: i32, y: i32) {
         let s = self.s();
         let Some(d) = &mut self.drop else { return };
-        let r = rc(0, 0, d.size.0, d.size.1);
+        let r = rc(0, 0, width(&d.rect), height(&d.rect));
         let inner = inset(r, s);
         let need_bar = d.bar.total > d.bar.page;
         let lines = if need_bar { rc(inner.left, inner.top, inner.right - SCROLL_W * s, inner.bottom) } else { inner };
@@ -1473,7 +1534,6 @@ impl Panel {
             let k = (y - lines.top) / d.line + d.bar.pos;
             (y >= lines.top && y < lines.bottom && k < d.bar.total).then_some(k as usize)
         };
-        let hwnd = d.hwnd;
         match m {
             Mouse::Move => {
                 if let Some((from, y0)) = d.thumb {
@@ -1484,7 +1544,6 @@ impl Panel {
                 {
                     d.hover = Some(k);
                 }
-                self.ops.push(Op::Repaint(hwnd));
             }
             Mouse::Down | Mouse::DoubleClick => {
                 if !contains(&r, x, y) {
@@ -1501,7 +1560,6 @@ impl Panel {
                 } else if let Some(k) = row(y, d) {
                     d.hover = Some(k);
                 }
-                self.ops.push(Op::Repaint(hwnd));
             }
             Mouse::Up => {
                 if d.thumb.take().is_some() {
@@ -1514,10 +1572,113 @@ impl Panel {
         }
     }
 
-    fn drop_wheel(&mut self, delta: i32) {
+    fn drop_wheel(&mut self, lines: i32) {
         if let Some(d) = &mut self.drop {
-            d.bar.set_pos(d.bar.pos - delta / 40);
-            self.ops.push(Op::Repaint(d.hwnd));
+            d.bar.set_pos(d.bar.pos + lines);
+        }
+    }
+
+    // ---- Events.
+
+    /// One event of the panel's own window, positions in its pixels.
+    fn event(&mut self, e: &window::Event) {
+        match *e {
+            window::Event::Button { button, down, clicks, x, y, mods, .. } => {
+                let left = button == MouseButton::Left;
+                if self.drop.is_some() {
+                    // An open list has the pointer, as with a capture: a
+                    // press outside it, or in another window, closes it.
+                    if left || down {
+                        self.list_mouse(if down { Mouse::Down } else { Mouse::Up }, x, y);
+                    }
+                } else if left && down {
+                    self.mouse_down(x, y, clicks >= 2 && clicks % 2 == 0, mods.shift);
+                } else if left {
+                    self.mouse_up(x, y);
+                }
+            }
+            window::Event::Move { x, y, .. } => {
+                if self.drop.is_some() {
+                    self.list_mouse(Mouse::Move, x, y);
+                } else {
+                    self.mouse_move(x, y);
+                }
+            }
+            window::Event::Wheel { dy, x, y, .. } => {
+                let turned = self.wheel - dy * WHEEL_LINES;
+                let lines = turned.trunc() as i32;
+                self.wheel = turned.fract();
+                if self.drop.is_some() {
+                    self.drop_wheel(lines);
+                } else {
+                    self.wheel(x, y, lines);
+                }
+            }
+            window::Event::Key { vk, down, mods, .. } => {
+                self.alt = mods.alt;
+                if !down {
+                    self.key_up(vk);
+                } else if !self.key(vk, mods.alt, mods.ctrl, mods.shift)
+                    && mods.alt
+                    && self.drop.is_none()
+                    && let Ok(c) = u8::try_from(vk.0)
+                    && (c.is_ascii_uppercase() || c.is_ascii_digit())
+                {
+                    self.mnemonic(char::from(c));
+                }
+            }
+            window::Event::Text(ref text) => {
+                if !self.alt {
+                    text.chars().for_each(|c| self.char(c));
+                }
+            }
+            window::Event::Focus(on) => {
+                (self.active, self.has_focus) = (on, on);
+                if on {
+                    self.restart_caret();
+                } else {
+                    (self.press, self.key_press, self.alt) = (None, None, false);
+                    if self.drop.is_some() {
+                        self.ops.push(Op::CloseDrop);
+                    }
+                }
+            }
+            window::Event::Close => self.cancel(),
+            _ => {}
+        }
+    }
+
+    /// The pointer at a point of the panel, for the open list.
+    fn list_mouse(&mut self, m: Mouse, x: i32, y: i32) {
+        let Some(d) = &self.drop else { return };
+        let (left, top) = (d.rect.left, d.rect.top);
+        self.drop_mouse(m, x - left, y - top);
+    }
+
+    /// One event of the open list's popup, positions in its pixels.
+    fn list_event(&mut self, e: &window::Event) {
+        match *e {
+            window::Event::Button { button: MouseButton::Left, down, x, y, .. } => {
+                self.drop_mouse(if down { Mouse::Down } else { Mouse::Up }, x, y);
+            }
+            window::Event::Move { x, y, .. } => self.drop_mouse(Mouse::Move, x, y),
+            window::Event::Wheel { .. } => self.event(e),
+            // The system closes popups when another window gets the focus.
+            window::Event::Close => self.ops.push(Op::CloseDrop),
+            _ => {}
+        }
+    }
+
+    fn restart_caret(&mut self) {
+        self.caret_on = true;
+        self.blink = Instant::now() + BLINK;
+    }
+
+    /// Turns the caret on or off when its time has come.
+    fn tick(&mut self, now: Instant) {
+        if self.has_focus && now >= self.blink {
+            self.caret_on = !self.caret_on;
+            self.blink = now + BLINK;
         }
     }
 
@@ -1835,6 +1996,391 @@ fn set_clipboard_text(clipboard: &mut String, text: &str) {
 
 // ---- Windows.
 
+type Shared = Rc<RefCell<Panel>>;
+type Step = fn();
+
+thread_local! {
+    /// The open panels, the frontmost last.
+    static PANELS: RefCell<Vec<(window::Id, Shared)>> = const { RefCell::new(Vec::new()) };
+    static STEP: Cell<Option<Step>> = const { Cell::new(None) };
+    /// The front dialog's caption and working close button, for [`hit`].
+    static HIT: Cell<(RECT, Option<RECT>)> = const {
+        Cell::new((RECT { left: 0, top: 0, right: 0, bottom: 0 }, None))
+    };
+    /// The dialogs opened so far.
+    static OPENED: Cell<u32> = const { Cell::new(0) };
+}
+
+/// The caption drags the dialog, except over its close button. SDL calls
+/// this from inside its own functions, so it reads nothing a caller holds.
+fn hit(x: i32, y: i32) -> u32 {
+    let (caption, close) = HIT.get();
+    if contains(&caption, x, y) && !close.is_some_and(|r| contains(&r, x, y)) { HTCAPTION } else { HTCLIENT }
+}
+
+fn lookup(id: window::Id) -> Option<Shared> {
+    PANELS.with(|p| p.borrow().iter().find(|e| e.0 == id).map(|e| e.1.clone()))
+}
+
+/// The system's dots per inch.
+fn dpi() -> u32 {
+    (96.0 * window::scale()).round() as u32
+}
+
+/// `f` runs after each step of a dialog's loop, once what the step changed is
+/// on the screen and with no panel borrowed: it answers a test's lines. The
+/// loop counts its own events for them (`testing::count`).
+pub fn set_step(f: fn()) {
+    STEP.set(Some(f));
+}
+
+/// The open dialogs, the frontmost first.
+pub fn open_panels() -> Vec<window::Id> {
+    PANELS.with(|p| p.borrow().iter().rev().map(|e| e.0).collect())
+}
+
+/// A panel's open drop-down list: its rectangle, and the lines it shows,
+/// each with its rectangle and whether it is highlighted, all in the panel's
+/// pixels.
+pub struct OpenList {
+    pub rect: RECT,
+    pub rows: Vec<(String, RECT, bool)>,
+}
+
+/// The list open in panel `id`, if any.
+pub fn open_list(id: window::Id) -> Option<OpenList> {
+    let cell = lookup(id)?;
+    let p = cell.try_borrow().ok()?;
+    let d = p.drop.as_ref()?;
+    let Kind::Combo { items, .. } = &p.form.controls[d.ctl].kind else { return None };
+    let inner = inset(d.rect, p.s());
+    let right = if d.bar.total > d.bar.page { inner.right - SCROLL_W * p.s() } else { inner.right };
+    let rows = (0..d.bar.page)
+        .filter_map(|row| {
+            let k = (d.bar.pos + row) as usize;
+            let top = inner.top + row * d.line;
+            Some((items.get(k)?.clone(), rc(inner.left, top, right, top + d.line), d.hover == Some(k)))
+        })
+        .collect();
+    Some(OpenList { rect: d.rect, rows })
+}
+
+/// Runs `f` on the controls of panel `id`, then repaints it; `None` if it is
+/// gone or busy.
+pub fn with_form<R>(id: window::Id, f: impl FnOnce(&mut Form) -> R) -> Option<R> {
+    let cell = lookup(id)?;
+    let r = {
+        let mut p = cell.try_borrow_mut().ok()?;
+        let r = f(&mut p.form);
+        if p.form.resize.is_some() {
+            p.ops.push(Op::Resize);
+        }
+        r
+    };
+    run_ops(Some(id), &cell);
+    paint(id, &cell);
+    Some(r)
+}
+
+/// Carries out what a panel queued, with its state free. `host` is the window
+/// the panel is in, if it is in one.
+fn run_ops(host: Option<window::Id>, cell: &Shared) {
+    loop {
+        let ops = match cell.try_borrow_mut() {
+            Ok(mut p) => std::mem::take(&mut p.ops),
+            Err(_) => return,
+        };
+        if ops.is_empty() {
+            return;
+        }
+        for op in ops {
+            match op {
+                Op::OpenDrop(i) => open_drop(host, cell, i),
+                Op::CloseDrop => close_drop(cell),
+                Op::Close => {
+                    close_drop(cell);
+                    cell.borrow_mut().done = true;
+                }
+                Op::Later(f) => {
+                    let opened = OPENED.get();
+                    f();
+                    // A dialog opened over this one took the releases of what
+                    // was held here.
+                    if OPENED.get() != opened {
+                        let mut p = cell.borrow_mut();
+                        (p.press, p.key_press, p.alt) = (None, None, false);
+                        p.restart_caret();
+                    }
+                }
+                // Only tool windows ask, which are still to come.
+                Op::ReturnFocus => {}
+                Op::Resize => {
+                    let size = {
+                        let mut p = cell.borrow_mut();
+                        p.form.resize.take().map(|to| {
+                            p.spec.size = to;
+                            Panel::window_size(p.spec.style, to, p.s())
+                        })
+                    };
+                    if let Some((w, h)) = size {
+                        if let Some(id) = host {
+                            window::resize_dialog(id, w, h);
+                        }
+                        resized(host, cell, (w, h));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Lays out for the window's size, or for `asked` where there is no window.
+fn resized(host: Option<window::Id>, cell: &Shared, asked: (i32, i32)) {
+    let got = host.map(window::size_of).filter(|&(w, h)| w > 0 && h > 0);
+    let p = &mut *cell.borrow_mut();
+    p.size = got.unwrap_or(asked);
+    p.layout();
+    p.logic.resized(&mut p.form);
+}
+
+fn close_drop(cell: &Shared) {
+    let drop = cell.borrow_mut().drop.take();
+    if let Some(id) = drop.and_then(|d| d.window) {
+        window::close_window(id);
+    }
+}
+
+fn open_drop(host: Option<window::Id>, cell: &Shared, i: usize) {
+    if cell.borrow().drop.is_some() {
+        close_drop(cell);
+        return;
+    }
+    let (below_of, rect) = {
+        let p = &mut *cell.borrow_mut();
+        let Kind::Combo { items, rows, .. } = &p.form.controls[i].kind else { return };
+        let n = items.len() as i32;
+        if n == 0 {
+            return;
+        }
+        let shown = n.min((*rows).max(1));
+        let sel = p.combo_sel(i);
+        let r = p.form.rect(i);
+        let line = p.form.fonts.line;
+        let rect = rc(r.left, r.bottom, r.right, r.bottom + shown * line + 2 * p.s());
+        let mut bar = ScrollBar { pos: 0, page: shown, total: n };
+        if let Some(k) = sel {
+            bar.show(k as i32);
+        }
+        p.drop = Some(Drop { window: None, ctl: i, hover: sel, bar, line, rect, thumb: None });
+        (r, rect)
+    };
+    let Some(host) = host else { return };
+    match window::open_popup(host, rect) {
+        Ok(id) => {
+            if let Some(d) = &mut cell.borrow_mut().drop {
+                d.window = Some(id);
+            }
+            settle_drop(host, cell, below_of);
+            paint_list_window(cell);
+        }
+        Err(e) => {
+            eprintln!("paintSimple: no list can be opened: {e}");
+            cell.borrow_mut().drop = None;
+        }
+    }
+}
+
+/// Takes the list's place from its popup. The system keeps a popup on the
+/// screen by moving it: one moved up over its box `r` goes above the box
+/// instead. Where a dialog is on the screen cannot be asked, so this is how a
+/// lack of room below shows.
+fn settle_drop(host: window::Id, cell: &Shared, r: RECT) {
+    let Some((id, rect)) = cell.borrow().drop.as_ref().and_then(|d| Some((d.window?, d.rect))) else { return };
+    let mut got = window::rect_of(id);
+    let mut now = id;
+    // Some pixels of rounding to whole points are no move.
+    if rect.top >= r.bottom && got.top < r.bottom - height(&r) / 2 {
+        window::close_window(id);
+        let above = rc(r.left, r.top - height(&rect), r.right, r.top);
+        let Ok(again) = window::open_popup(host, above) else {
+            cell.borrow_mut().drop = None;
+            return;
+        };
+        now = again;
+        got = window::rect_of(again);
+    }
+    if let Some(d) = &mut cell.borrow_mut().drop {
+        (d.window, d.rect) = (Some(now), got);
+    }
+}
+
+/// Draws with `f` on a picture of window `id`'s size and presents it.
+fn present(id: window::Id, s: i32, f: impl FnOnce(&mut Painter, i32, i32)) {
+    let (w, h) = window::size_of(id);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    // ponytail: a new picture each time; keep one per panel if a dialog ever
+    // redraws often enough to matter.
+    let mut surface = Surface::new();
+    surface.reserve(w, h);
+    f(&mut surface.painter(s, theme()), w, h);
+    window::present_to(id, surface.pixels().0, w, h, &[rc(0, 0, w, h)]);
+}
+
+fn theme() -> &'static Theme {
+    #[cfg(test)]
+    if let Some(t) = tests::THEME.get() {
+        return t.theme();
+    }
+    crate::ui::theme().theme()
+}
+
+fn paint_list_window(cell: &Shared) {
+    let p = cell.borrow();
+    if let Some(id) = p.drop.as_ref().and_then(|d| d.window) {
+        present(id, p.s(), |painter, w, h| p.paint_drop(painter, w, h));
+    }
+}
+
+/// Shows the panel, and its list, as they are now.
+fn paint(id: window::Id, cell: &Shared) {
+    {
+        let p = &mut *cell.borrow_mut();
+        HIT.set((p.caption_rect(), p.spec.can_close.then(|| p.close_rect())));
+        present(id, p.s(), |painter, _, _| p.paint(painter));
+    }
+    paint_list_window(cell);
+}
+
+/// An event of the window `at`: the panel's host `id`, or its list's popup.
+fn dispatch(id: Option<window::Id>, cell: &Shared, at: Option<window::Id>, e: &window::Event) {
+    let list = cell.borrow().drop.as_ref().and_then(|d| d.window);
+    match e {
+        _ if at != id => {
+            if at == list {
+                cell.borrow_mut().list_event(e);
+            }
+        }
+        window::Event::ScaleChanged => {
+            close_drop(cell);
+            let size = {
+                let mut p = cell.borrow_mut();
+                p.set_scale(dpi());
+                p.size
+            };
+            if let Some(id) = id {
+                window::resize_dialog(id, size.0, size.1);
+            }
+            resized(id, cell, size);
+        }
+        window::Event::Resized => {
+            let size = cell.borrow().size;
+            resized(id, cell, size);
+        }
+        e => cell.borrow_mut().event(e),
+    }
+    run_ops(id, cell);
+}
+
+/// The pointer's shape over a panel: the I-beam over text.
+fn shape(p: &Panel, x: i32, y: i32) -> SystemPointer {
+    let text = p.drop.is_none()
+        && p.hit_control(x, y).is_some_and(|i| p.form.controls[i].takes_text() && contains(&p.form.text_area(i), x, y));
+    if text { SystemPointer::IBeam } else { SystemPointer::Arrow }
+}
+
+/// Runs a modal dialog over `owner`, the main window or an open dialog, until
+/// its logic closes it, and gives the logic back. `focus` names the control
+/// that starts with the focus (else the first tab stop). Where no window can
+/// be opened the logic comes back as if cancelled.
+pub fn modal<L: Logic>(owner: window::Id, spec: Spec, controls: Vec<Control>, focus: Option<u32>, logic: L) -> L {
+    let mut panel = Panel::new(spec, controls, focus, Box::new(logic), dpi());
+    let (w, h) = panel.size;
+    let before = HIT.get();
+    let id = match window::open_dialog(owner, &panel.spec.title, w, h, hit) {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!("paintSimple: the dialog \"{}\" cannot be opened: {e}", panel.spec.title);
+            panel.cancel();
+            return own_logic(panel);
+        }
+    };
+    OPENED.set(OPENED.get() + 1);
+    panel.form.hwnd = id;
+    let cell = Rc::new(RefCell::new(panel));
+    PANELS.with(|p| p.borrow_mut().push((id, cell.clone())));
+    // A logic may size itself to the window it got.
+    resized(Some(id), &cell, (w, h));
+    run(id, &cell);
+    close_drop(&cell);
+    // A button still held is released in the owner, which gets no press for
+    // it (see `window::close_window`).
+    window::close_window(id);
+    window::set_pointer(Pointer::System(SystemPointer::Arrow));
+    HIT.set(before);
+    PANELS.with(|p| p.borrow_mut().retain(|e| e.0 != id));
+    own_logic(Rc::try_unwrap(cell).ok().expect("no other reference to a closed dialog").into_inner())
+}
+
+fn own_logic<L: Logic>(panel: Panel) -> L {
+    *panel.logic.into_any().downcast::<L>().expect("the dialog's own logic")
+}
+
+/// The dialog's loop.
+fn run(id: window::Id, cell: &Shared) {
+    let mut caret = None;
+    let mut pointer = SystemPointer::Arrow;
+    while !cell.borrow().done {
+        paint(id, cell);
+        // Text input stays on, for mnemonics and a list's first letters; an
+        // input method is told where the caret is.
+        let now = {
+            let p = cell.borrow();
+            let at = p.form.focus.and_then(|i| p.form.field_caret(i));
+            at.map(|(c, _)| rc(c.x, c.y, c.x + c.w, c.y + c.h))
+        };
+        if caret != Some(now) {
+            window::text_input_to(id, true, now);
+            caret = Some(now);
+        }
+        if let Some(step) = STEP.get() {
+            step();
+            run_ops(Some(id), cell);
+        }
+        if cell.borrow().done {
+            break;
+        }
+        let blink = {
+            let p = cell.borrow();
+            p.has_focus.then_some(p.blink)
+        };
+        for (at, e) in &window::wait_nested(Some(id), blink) {
+            testing::count(e);
+            dispatch(Some(id), cell, Some(*at), e);
+            if cell.borrow().done {
+                break;
+            }
+            if let window::Event::Move { x, y, .. } = *e {
+                let now = if *at == id { shape(&cell.borrow(), x, y) } else { SystemPointer::Arrow };
+                if now != pointer {
+                    window::set_pointer(Pointer::System(now));
+                    pointer = now;
+                }
+            }
+        }
+        cell.borrow_mut().tick(Instant::now());
+        // Where the popup has ended up may be told only later.
+        let open = {
+            let p = cell.borrow();
+            p.drop.as_ref().map(|d| p.form.rect(d.ctl))
+        };
+        if let Some(r) = open {
+            settle_drop(id, cell, r);
+        }
+    }
+}
+
 /// `(x, y)` moved so a `w` x `h` window fits in `area` where it can.
 fn fit(x: i32, y: i32, w: i32, h: i32, area: RECT) -> (i32, i32) {
     let x = x.min(area.right - w).max(area.left);
@@ -1870,7 +2416,13 @@ fn sizing_hit(x: i32, y: i32, w: i32, h: i32, b: i32, corner: i32) -> Option<u32
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
+    use paint_core::Mods;
+    use sdl3_sys::everything::*;
+
     use super::*;
+    use crate::shared::ThemeId;
 
     #[test]
     fn logic_downcasts_to_its_type() {
@@ -1978,22 +2530,8 @@ mod tests {
                 Action::None
             }
         }
-        let mut p = Panel {
-            spec: Spec::dialog("Test", 100, 40),
-            form: Form::new(vec![Control::edit(30, (0, 0, 60, 20), "", Filter::Any, 0)], 1),
-            logic: Box::new(Seen::default()),
-            active: true,
-            has_focus: true,
-            press: None,
-            key_press: None,
-            drop: None,
-            ops: Vec::new(),
-            done: false,
-            caret_on: true,
-            size: (106, 64),
-            clipboard: String::new(),
-        };
-        p.layout();
+        let controls = vec![Control::edit(30, (0, 0, 60, 20), "", Filter::Any, 0)];
+        let mut p = Panel::new(Spec::dialog("Test", 100, 40), controls, None, Box::new(Seen::default()), 96);
         p.form.focus_on(30);
         let ctrl = |p: &mut Panel, c: u8| assert!(p.key(VIRTUAL_KEY(u16::from(c)), false, true, false));
         for ch in "ab\u{8}c".chars() {
@@ -2010,5 +2548,521 @@ mod tests {
         // Three characters typed, one cut, two pastes; a copy changes nothing.
         assert_eq!(downcast::<Seen>(&mut p.logic).unwrap().0, [(30, Event::Changed); 6]);
         assert!(p.ops.is_empty(), "editing asks nothing of the window");
+    }
+
+    thread_local! {
+        /// The theme the pictures of the example dialog are drawn in.
+        pub(super) static THEME: Cell<Option<ThemeId>> = const { Cell::new(None) };
+    }
+
+    const NAME: u32 = 40;
+    const KIND: u32 = 41;
+    const NESTED: u32 = 42;
+    const CLOSES_ON_PRESS: u32 = 43;
+
+    /// Records its events; OK and Cancel close. `NESTED` opens a dialog over
+    /// this one, and a press on `CLOSES_ON_PRESS` closes while it is held.
+    #[derive(Default)]
+    struct Record {
+        events: Vec<(u32, Event)>,
+        closed_by: u32,
+        inner: u32,
+    }
+
+    impl Logic for Record {
+        fn event(&mut self, form: &mut Form, id: u32, e: Event) -> Action {
+            self.events.push((id, e));
+            match (id, e) {
+                (IDOK | IDCANCEL, Event::Click) => {
+                    self.closed_by = id;
+                    Action::Close
+                }
+                (CLOSES_ON_PRESS, Event::Mouse(Mouse::Down, ..)) => {
+                    self.closed_by = id;
+                    Action::Close
+                }
+                // Typing "!" opens one too, with the focus left in the box.
+                (NAME, Event::Changed) if !form.text(NAME).ends_with('!') => Action::None,
+                (NESTED, Event::Click) | (NAME, Event::Changed) => {
+                    let owner = form.hwnd;
+                    self.inner += 1;
+                    Action::Later(Box::new(move || {
+                        modal(owner, Spec::dialog("Inner", 120, 40), buttons(), None, Record::default());
+                    }))
+                }
+                _ => Action::None,
+            }
+        }
+    }
+
+    fn buttons() -> Vec<Control> {
+        vec![
+            Control::default_button(IDOK, "OK", (10, 10, 50, 23)),
+            Control::button(IDCANCEL, "Cancel", (65, 10, 50, 23)),
+        ]
+    }
+
+    /// Two edit boxes' worth of controls, at scale 1.
+    fn fields() -> Vec<Control> {
+        let kinds = ["Ant", "Bee", "Cat", "Dog", "Eel", "Fox", "Gnu", "Hen"].map(String::from).to_vec();
+        vec![
+            Control::label("&Name:", (5, 5, 40, 20)),
+            Control::edit(NAME, (50, 5, 100, 20), "two words", Filter::Any, 0),
+            Control::combo(KIND, (50, 30, 100, 20), kinds, "Bee", false, Filter::Any, 4),
+            Control::default_button(IDOK, "OK", (10, 100, 50, 23)),
+            Control::button(IDCANCEL, "&Cancel", (65, 100, 50, 23)),
+        ]
+    }
+
+    fn shared() -> Shared {
+        let spec = Spec::dialog("Test", 160, 130);
+        Rc::new(RefCell::new(Panel::new(spec, fields(), None, Box::new(Record::default()), 96)))
+    }
+
+    fn send(cell: &Shared, e: window::Event) {
+        dispatch(None, cell, None, &e);
+    }
+
+    fn key_event(vk: VIRTUAL_KEY, down: bool, mods: Mods) -> window::Event {
+        window::Event::Key { vk, down, repeat: false, mods }
+    }
+
+    fn press(cell: &Shared, vk: VIRTUAL_KEY) {
+        send(cell, key_event(vk, true, Mods::default()));
+        send(cell, key_event(vk, false, Mods::default()));
+    }
+
+    fn button_event(down: bool, clicks: u8, (x, y): (i32, i32)) -> window::Event {
+        let time = Duration::ZERO;
+        window::Event::Button { button: MouseButton::Left, down, clicks, x, y, mods: Mods::default(), time }
+    }
+
+    fn click(cell: &Shared, at: (i32, i32)) {
+        send(cell, button_event(true, 1, at));
+        send(cell, button_event(false, 1, at));
+    }
+
+    /// The middle of control `id`, in the panel's pixels.
+    fn middle(cell: &Shared, id: u32) -> (i32, i32) {
+        let p = cell.borrow();
+        let r = p.form.rect(p.form.index(id).unwrap());
+        ((r.left + r.right) / 2, (r.top + r.bottom) / 2)
+    }
+
+    fn focused(cell: &Shared) -> u32 {
+        let p = cell.borrow();
+        p.form.focus.map_or(0, |i| p.form.controls[i].id)
+    }
+
+    fn closed_by(cell: &Shared) -> Option<u32> {
+        let p = &mut *cell.borrow_mut();
+        let by = downcast::<Record>(&mut p.logic).unwrap().closed_by;
+        p.done.then_some(by)
+    }
+
+    #[test]
+    fn tab_and_shift_tab_move_the_focus() {
+        let cell = shared();
+        assert_eq!(focused(&cell), NAME);
+        let shift = Mods { shift: true, ..Default::default() };
+        press(&cell, VK_TAB);
+        press(&cell, VK_TAB);
+        assert_eq!(focused(&cell), IDOK);
+        send(&cell, key_event(VK_TAB, true, shift));
+        assert_eq!(focused(&cell), KIND);
+    }
+
+    #[test]
+    fn enter_esc_and_alt_close() {
+        let cell = shared();
+        press(&cell, VK_RETURN);
+        assert_eq!(closed_by(&cell), Some(IDOK));
+        let cell = shared();
+        press(&cell, VK_ESCAPE);
+        assert_eq!(closed_by(&cell), Some(IDCANCEL));
+        let cell = shared();
+        let alt = Mods { alt: true, ..Default::default() };
+        send(&cell, key_event(VIRTUAL_KEY(u16::from(b'C')), true, alt));
+        send(&cell, window::Event::Text("c".into()));
+        assert_eq!(closed_by(&cell), Some(IDCANCEL));
+        assert_eq!(cell.borrow().form.text(NAME), "two words", "Alt's letter is not typed");
+    }
+
+    #[test]
+    fn typing_replaces_and_a_double_click_selects_a_word() {
+        let cell = shared();
+        send(&cell, window::Event::Text("one two".into()));
+        assert_eq!(cell.borrow().form.text(NAME), "one two");
+        let (x, y) = {
+            let p = cell.borrow();
+            let area = p.form.text_area(p.form.index(NAME).unwrap());
+            (area.left + 2, (area.top + area.bottom) / 2)
+        };
+        send(&cell, button_event(true, 1, (x, y)));
+        send(&cell, button_event(false, 1, (x, y)));
+        send(&cell, button_event(true, 2, (x, y)));
+        send(&cell, button_event(false, 2, (x, y)));
+        send(&cell, window::Event::Text("1".into()));
+        assert!(cell.borrow().form.text(NAME).starts_with('1'));
+        assert!(cell.borrow().form.text(NAME).ends_with("two"));
+    }
+
+    #[test]
+    fn a_list_opens_scrolls_chooses_and_closes() {
+        let cell = shared();
+        let combo = middle(&cell, KIND);
+        click(&cell, combo);
+        let (rect, line) = {
+            let p = cell.borrow();
+            let d = p.drop.as_ref().expect("the list stays open after the click that opened it");
+            assert_eq!((d.bar.page, d.bar.total, d.hover), (4, 8, Some(1)));
+            assert_eq!(d.rect.top, p.form.rect(p.form.index(KIND).unwrap()).bottom);
+            (d.rect, d.line)
+        };
+        let wheel =
+            window::Event::Wheel { dx: 0.0, dy: -1.0, x: rect.left + 5, y: rect.top + 5, mods: Mods::default() };
+        send(&cell, wheel);
+        assert_eq!(cell.borrow().drop.as_ref().unwrap().bar.pos, 3);
+        // The second line shown, by a press and release in it.
+        click(&cell, (rect.left + 5, rect.top + 1 + line + line / 2));
+        assert!(cell.borrow().drop.is_none());
+        assert_eq!(cell.borrow().form.text(KIND), "Eel");
+        // Pressed outside, in the panel and as handed back from another window.
+        for outside in [(5, 100), (-1, -1)] {
+            click(&cell, combo);
+            assert!(cell.borrow().drop.is_some());
+            send(&cell, button_event(true, 1, outside));
+            assert!(cell.borrow().drop.is_none());
+            assert!(cell.borrow().press.is_none(), "it closes the list and does nothing else");
+        }
+    }
+
+    /// A handed-back press with no list open neither presses nor selects.
+    #[test]
+    fn a_press_from_another_window_does_nothing() {
+        let cell = shared();
+        send(&cell, button_event(true, 2, (-1, -1)));
+        assert!(cell.borrow().press.is_none() && cell.borrow().ops.is_empty());
+        assert_eq!(focused(&cell), NAME);
+    }
+
+    #[test]
+    fn a_dialog_with_no_window_comes_back_cancelled() {
+        let got = modal(window::MAIN, Spec::dialog("None", 120, 40), buttons(), None, Record::default());
+        assert_eq!(got.closed_by, IDCANCEL);
+    }
+
+    const CHILD: &str = "PAINTSIMPLE_PANEL_CHILD";
+
+    /// SDL wants one thread, and `window`'s test has it: the dialogs on the
+    /// `dummy` driver run in a process of their own.
+    #[test]
+    fn dialogs_open_and_close() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "panel::tests::dialogs_in_a_child", "--ignored", "--nocapture"])
+            .env(CHILD, "1")
+            .spawn()
+            .unwrap();
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success());
+                return;
+            }
+            if Instant::now() >= end {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("a dialog did not close");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// What the child's steps do, in turn. A dialog's loop also steps for
+    /// events the script did not push, so each answers whether what it waited
+    /// for had come, and is asked again if not.
+    type Act = fn() -> bool;
+
+    thread_local! {
+        static SCRIPT: RefCell<VecDeque<Act>> = const { RefCell::new(VecDeque::new()) };
+    }
+
+    fn script_step() {
+        let act = SCRIPT.with(|s| s.borrow().front().copied());
+        // Popped only once done: an act that opens a dialog would otherwise
+        // run again under it.
+        if let Some(act) = act
+            && act()
+        {
+            SCRIPT.with(|s| s.borrow_mut().pop_front());
+        }
+    }
+
+    /// SDL's windows, the oldest (the main window) first.
+    fn sdl_windows() -> Vec<*mut SDL_Window> {
+        let mut n = 0;
+        // SAFETY: SDL gives an array of `n` windows, copied and then freed.
+        let mut all = unsafe {
+            let list = SDL_GetWindows(&mut n);
+            let all = std::slice::from_raw_parts(list, n as usize).to_vec();
+            SDL_free(list.cast());
+            all
+        };
+        // SAFETY: live windows.
+        all.sort_by_key(|&w| unsafe { SDL_GetWindowID(w).0 });
+        all
+    }
+
+    fn main_id() -> SDL_WindowID {
+        // SAFETY: a live window.
+        unsafe { SDL_GetWindowID(sdl_windows()[0]) }
+    }
+
+    fn push(mut e: SDL_Event) {
+        // SAFETY: SDL copies the event.
+        assert!(unsafe { SDL_PushEvent(&mut e) });
+    }
+
+    /// Pushes a key to the main window, which hands it to the front dialog.
+    fn push_key(key: SDL_Keycode) {
+        let id = main_id();
+        push(SDL_Event {
+            key: SDL_KeyboardEvent { r#type: SDL_EVENT_KEY_DOWN, windowID: id, key, down: true, ..Default::default() },
+        });
+    }
+
+    fn push_press() {
+        let id = main_id();
+        push(SDL_Event {
+            button: SDL_MouseButtonEvent {
+                r#type: SDL_EVENT_MOUSE_BUTTON_DOWN,
+                windowID: id,
+                button: SDL_BUTTON_LEFT as u8,
+                down: true,
+                clicks: 1,
+                ..Default::default()
+            },
+        });
+    }
+
+    /// Where the oldest dialog, the window after the main one, has its caret
+    /// for an input method; `None` while it takes no text.
+    fn outer_caret() -> Option<(i32, i32)> {
+        let window = sdl_windows()[1];
+        let (mut area, mut cursor) = (SDL_Rect::default(), 0);
+        // SAFETY: a live window, and locals to write to.
+        unsafe {
+            let known = SDL_TextInputActive(window) && SDL_GetTextInputArea(window, &mut area, &mut cursor);
+            known.then_some((area.x, area.y))
+        }
+    }
+
+    fn front() -> window::Id {
+        open_panels()[0]
+    }
+
+    #[test]
+    #[ignore = "run by `dialogs_open_and_close`, in a process of its own"]
+    fn dialogs_in_a_child() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        // SAFETY: static strings. No window of this test may reach a desktop.
+        unsafe { SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, c"dummy".as_ptr(), SDL_HINT_OVERRIDE) };
+        open_main((320, 240));
+        set_step(script_step);
+        let run = |script: &[Act], controls: Vec<Control>| {
+            SCRIPT.with(|s| *s.borrow_mut() = script.iter().copied().collect());
+            let got = modal(window::MAIN, Spec::dialog("Outer", 160, 130), controls, None, Record::default());
+            assert!(SCRIPT.with(|s| s.borrow().is_empty()), "closed before the script's end");
+            assert!(open_panels().is_empty());
+            got
+        };
+
+        // A pushed Enter, read back through `with_form` from the step.
+        let got = run(
+            &[|| {
+                assert_eq!(with_form(front(), |f| f.text(NAME)).as_deref(), Some("two words"));
+                push_key(SDLK_RETURN);
+                true
+            }],
+            fields(),
+        );
+        assert_eq!(got.closed_by, IDOK);
+
+        // A list on its popup, closed by a press on the main window.
+        let got = run(
+            &[
+                || {
+                    push_key(SDLK_TAB);
+                    push_key(SDLK_F4);
+                    true
+                },
+                || {
+                    let Some(list) = open_list(front()) else { return false };
+                    assert_eq!(list.rows.len(), 4);
+                    assert!(list.rows[1].2 && list.rows[1].0 == "Bee");
+                    push_press();
+                    true
+                },
+                || {
+                    let closed = open_list(front()).is_none();
+                    if closed {
+                        push_key(SDLK_ESCAPE);
+                    }
+                    closed
+                },
+            ],
+            fields(),
+        );
+        assert_eq!(got.closed_by, IDCANCEL);
+
+        // A dialog over a dialog, from the outer's own loop.
+        let got = run(
+            &[
+                || {
+                    assert!(outer_caret().is_some_and(|at| at != (0, 0)));
+                    push(SDL_Event {
+                        text: SDL_TextInputEvent {
+                            r#type: SDL_EVENT_TEXT_INPUT,
+                            windowID: main_id(),
+                            text: c"!".as_ptr(),
+                            ..Default::default()
+                        },
+                    });
+                    true
+                },
+                || {
+                    if open_panels().len() < 2 {
+                        return false;
+                    }
+                    assert_eq!(outer_caret(), Some((0, 0)), "the dialog on top has no caret");
+                    push_key(SDLK_ESCAPE);
+                    true
+                },
+                || {
+                    if open_panels().len() > 1 {
+                        return false;
+                    }
+                    assert!(outer_caret().is_some_and(|at| at != (0, 0)), "given back");
+                    let p = lookup(front()).unwrap();
+                    assert!(p.borrow().caret_on && p.borrow().has_focus);
+                    push_key(SDLK_ESCAPE);
+                    true
+                },
+            ],
+            fields(),
+        );
+        assert_eq!((got.inner, got.closed_by), (1, IDCANCEL));
+        window::close();
+    }
+
+    fn open_main(size: (i32, i32)) {
+        window::open(&window::Options {
+            title: "panel test".into(),
+            size: Some(size),
+            position: None,
+            min_size: (100, 100),
+            maximized: false,
+            topmost: false,
+            activate: true,
+        })
+        .unwrap();
+        window::show();
+        paint_main();
+    }
+
+    fn paint_main() {
+        let (w, h) = window::size();
+        window::present(&vec![0xFF00_8080; (w * h) as usize], w, h, &[]);
+    }
+
+    fn one_of_each() -> Vec<Control> {
+        const DOTS: &[&str] = &["kk..kk", "kk..kk", "..gg..", "..gg..", "kk..kk", "kk..kk"];
+        let mut c = fields();
+        c.truncate(3);
+        let items = ["Ant", "Bee", "Cat", "Dog", "Eel"].map(|t| Item { text: t.into(), ..Default::default() });
+        let mut all = Form::new(vec![Control::list(50, (170, 5, 90, 60), true)], 1);
+        all.set_list(50, items.to_vec(), Some(1));
+        c.append(&mut all.controls);
+        let editable = ["8", "10", "12", "14"].map(String::from).to_vec();
+        c.extend([
+            Control::label("&Size:", (5, 55, 40, 20)),
+            Control::combo(51, (50, 55, 100, 20), editable, "12", true, Filter::Any, 4),
+            Control::new(52, Kind::Check { checked: true }, (5, 80, 80, 14), "&Bold"),
+            Control::radio(53, "&One", (5, 96, 60, 14), 1, true),
+            Control::radio(54, "&Two", (65, 96, 60, 14), 1, false),
+            Control::group("A group", (170, 70, 90, 45)),
+            Control::toggle(55, (180, 85, 24, 22), Art::Rows(DOTS), false, "toggle"),
+            Control::toggle(56, (210, 85, 24, 22), Art::Rows(DOTS), true, "toggle"),
+            Control::image(Art::Rows(DOTS), (245, 92)),
+            Control::separator((5, 118, 255, 2)),
+            Control::wrapped(0, "Wrapped text goes on to a second line.", (5, 123, 140, 30)),
+            Control::custom(CLOSES_ON_PRESS, (150, 123, 30, 23), true),
+            Control::button(NESTED, "&More", (185, 123, 75, 23)),
+            Control::default_button(IDOK, "OK", (105, 155, 75, 23)),
+            Control::button(IDCANCEL, "Cancel", (185, 155, 75, 23)),
+        ]);
+        c
+    }
+
+    /// An example dialog with one of each control. The environment says the
+    /// theme (`PAINTSIMPLE_THEME`, 0 to 2) and whether it is larger than the
+    /// screen (`PAINTSIMPLE_PANEL_BIG`). It prints the controls' rectangles
+    /// and what the main window then gets. Run it only in a sway of one's own.
+    #[test]
+    #[ignore = "opens a window: run it in a private sway"]
+    fn shows_an_example_in_a_private_sway() {
+        assert!(std::env::var_os("PAINTSIMPLE_PRIVATE_SWAY").is_some(), "not in a private sway");
+        // SAFETY: the script runs this test alone, before SDL starts.
+        unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", "disabled:") };
+        let theme = std::env::var("PAINTSIMPLE_THEME").ok().and_then(|v| v.parse().ok());
+        THEME.set(Some(ThemeId::ALL[theme.unwrap_or(0)]));
+        open_main((900, 600));
+        // A tiling system gives the window its size only now, and what has no
+        // picture there takes no press.
+        let settled = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < settled {
+            window::wait(Some(settled));
+            paint_main();
+        }
+        set_step(|| {
+            thread_local!(static LAST: RefCell<String> = const { RefCell::new(String::new()) });
+            let id = front();
+            let mut now = with_form(id, |f| {
+                (0..f.controls.len())
+                    .map(|i| {
+                        let (c, r) = (&f.controls[i], f.rect(i));
+                        let at = (r.left, r.top, r.right, r.bottom);
+                        format!("{} {:?} {:?} {}\n", c.id, at, c.shown_text(), f.focus == Some(i))
+                    })
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+            if let Some(list) = open_list(id) {
+                let r = list.rect;
+                now += &format!("list {:?}\n", (r.left, r.top, r.right, r.bottom));
+            }
+            LAST.with(|l| {
+                if *l.borrow() != now {
+                    println!("size {:?}\n{now}--", window::size_of(id));
+                    *l.borrow_mut() = now;
+                }
+            });
+        });
+        let big = std::env::var_os("PAINTSIMPLE_PANEL_BIG").is_some();
+        let (w, h) = if big { (1600, 1100) } else { (265, 183) };
+        let spec = Spec::dialog("One of each", w, h);
+        let got = modal(window::MAIN, spec, one_of_each(), None, Record::default());
+        println!("closed by {}", got.closed_by);
+        let end = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < end {
+            for (w, e) in window::wait(Some(end)) {
+                if matches!(e, window::Event::Button { .. } | window::Event::Move { .. }) {
+                    println!("main after {w:?} {e:?}");
+                }
+            }
+        }
+        window::close();
     }
 }
