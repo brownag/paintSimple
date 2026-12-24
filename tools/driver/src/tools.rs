@@ -224,6 +224,8 @@ struct Run<'a> {
     sent: Counts,
     /// Moves the program counted beyond those sent.
     extra: u64,
+    /// The wheel has turned once.
+    wheeled: bool,
     /// The window pixel the pointer is on.
     pointer: Option<(u32, u32)>,
     mods: Mods,
@@ -685,6 +687,12 @@ impl Run<'_> {
                 self.move_window(((port.x + middle.0) as u32, (port.y + middle.1) as u32))?;
                 self.direct_move(&seen.view, middle);
                 self.s.set_mods(input::CTRL)?;
+                // SDL throws away the first XInput2 scroll after the pointer
+                // enters the window, as the base of the next. Had it arrived,
+                // the zoom below would be wrong.
+                if !std::mem::replace(&mut self.wheeled, true) && self.s.backend == Backend::X11 {
+                    self.s.wheel(0, -1)?;
+                }
                 self.s.wheel(0, -notches)?;
                 self.sent.wheels += 1;
                 self.s.set_mods(self.held_mods())?;
@@ -851,6 +859,7 @@ fn run_one(session: &mut Session, exe: &Path, scenario: &Scenario, label: &str) 
         grid: false,
         sent: Counts::default(),
         extra: 0,
+        wheeled: false,
         pointer: None,
         mods: Mods::default(),
         clock: Duration::ZERO,
@@ -908,6 +917,11 @@ pub fn run(exe: &Path, backend: Backend, scale: f64, only: Option<&str>) -> (boo
     let started = Instant::now();
     let mut report = String::new();
     let mut failed = false;
+    if let Some(o) = only
+        && !scenarios::all().iter().any(|s| s.name == o)
+    {
+        return (true, format!("{name}: no scenario is named {o}\n"));
+    }
     let mut session = match Session::start(backend, scale, (1600, 1000)) {
         Ok(s) => s,
         Err(e) => return (true, format!("{name}: FAILED: {e}\n")),
