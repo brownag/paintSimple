@@ -141,7 +141,7 @@ a side-by-side comparison of Stretch and Skew's resampling methods by eye, on ph
 
 ## Toolchain and repository
 
-This section describes the Win32 program on `master`; on `cross-platform` the `windows` crate is used only by `gdi-oracle`, and SDL3 joins in cross-platform milestone 3.
+This section describes the Win32 program on `master`; on `cross-platform` the `windows` crate is used only by `gdi-oracle`, and the shell uses SDL3 through `sdl3-sys`, built from source and linked in.
 
 - Rust stable, `x86_64-pc-windows-msvc`. The manifest is embedded through a `.rc` file, which works from any path (an absolute `/MANIFESTINPUT:` linker argument breaks at a comma in the path, LNK1117).
 - Static CRT (`+crt-static`), so the exe is one file without the VC++ redistributable.
@@ -172,10 +172,11 @@ Work happens on the `cross-platform` branch; `master` stays the working Win32 pr
    - Codecs are Rust crates (`png`, `zune-jpeg`, `jpeg-encoder`, `gif`, `tiff`, `image-webp`), the same on every system, in place of WIC. WebP now opens without an extension. JPEG XR, DDS and whatever other codecs a Windows PC has installed (HEIF/AVIF, camera RAW, JPEG XL) no longer open, nor do a few TIFF kinds (floating point, 12 bits, planar tiles). Colour profiles are not applied.
    - The interface is drawn with a bundled Liberation Sans (OFL 1.1), aliased as in Windows 98, so that it looks the same everywhere; its line is 12 pixels at 96 DPI where MS Sans Serif's was 13. The text tool uses the installed fonts, and both take a character their font lacks from another.
    - Text is placed character by character, without shaping: Arabic, Hebrew, Hindi and Thai are not laid out properly, and there are no colour emoji. A shaping crate is linked in already, for vertical text only.
-3. **A window that paints.** Main window, chrome, canvas, tools, keys, wheel, scroll bars, pointers. Done when a Linux test driver draws with every tool and the saved picture matches one made through paint-core directly, and the same source builds, opens and draws on Windows. Decided on the way:
+3. **A window that paints.** Main window, chrome, canvas, tools, keys, wheel, scroll bars, pointers. Done when a Linux test driver draws with every tool and the saved picture matches one made through paint-core directly, and the same source builds, opens and draws on Windows. **Status:** done but for the owner's own try on Linux and Windows. `tools/driver`'s 21 scenarios pass on Wayland and X11 at scales 1 and 1.8, and with the Windows program under Wine at scale 1. Decided on the way:
    - The canvas and the chrome are drawn by the CPU into one buffer, shown through SDL's renderer. Its window surface, which portability.md preferred untried, updates as fast (0.3 ms for a small area, 1 ms for a window of 1598x999), but its first frame came later on Wayland and X11, and under Wine it left a black strip.
    - Opening, saving and the question about unsaved changes come in this milestone already, through the system's own windows (the owner's choice, 2026-12-23); the program's own boxes replace the question in milestone 4. The menu bar is drawn but opens in milestone 4.
    - The Windows program is cross-built on Linux with mingw-w64 (the owner's choice, 2026-12-23).
+   - Known limits: on X11 SDL drops the first wheel notch after the pointer enters the window (XInput2 gives no starting value). On Linux a double click on the caption does not maximise, since SDL takes the press. Snap layouts are gone on Windows.
 4. **Menus, dialogs, tool windows, fullscreen.** Done when the driver opens every menu and dialog in all three themes, on Wayland and X11, at scales 1 and 1.8.
 5. **Desktop features; first Linux and Windows builds.** Clipboard, drops, input methods, packages. Done when pictures go both ways between paintSimple, GIMP and a browser, and a run by hand passes on GNOME, KDE and Windows; then the branch becomes `master`.
 6. **macOS** (needs a Mac). Done when a window draws and saves, menus and dialogs work by hand on a Retina and an ordinary display, and the bundle opens on a second Mac.
