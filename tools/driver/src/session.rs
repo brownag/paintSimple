@@ -243,10 +243,14 @@ impl Program {
     }
 
     /// Sends a test verb and waits for the line that answers it.
-    #[allow(dead_code, reason = "the program reads no verbs yet")]
     pub fn verb(&mut self, line: &str) -> Result<String, String> {
         writeln!(self.stdin, "{line}").map_err(|e| format!("{line}: {e}"))?;
         self.lines.recv_timeout(DEADLINE).map_err(|e| format!("{line}: no answer: {e}"))
+    }
+
+    pub fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 
     /// How the program ended, if it has.
@@ -430,6 +434,16 @@ impl Session {
         tail(&self.dir.join("sway.log")) + &tail(&self.dir.join("app.log"))
     }
 
+    /// Empties the program's data folder and writes `settings` there.
+    pub fn fresh_data(&self, settings: &str) -> Result<(), String> {
+        let data = self.dir.join("data");
+        let io = |e: std::io::Error| format!("{}: {e}", data.display());
+        std::fs::remove_dir_all(&data).map_err(io)?;
+        std::fs::DirBuilder::new().mode(0o700).create(&data).map_err(io)?;
+        // `settings.rs`'s file name.
+        std::fs::write(data.join("settings.ini"), settings).map_err(io)
+    }
+
     /// Starts `exe` in the session, unattended and with the session's data
     /// folder, then `args`, with `env` added.
     pub fn spawn_app(&self, exe: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<Program, String> {
@@ -478,7 +492,8 @@ impl Session {
     /// Where a pixel of the window is in a picture of the output.
     pub fn in_grab(&self, (x, y): (u32, u32)) -> (u32, u32) {
         let (n, d) = self.per_point();
-        let at = |origin: u32, p: u32| ((f64::from(origin) + f64::from(p * d) / f64::from(n)) * self.scale) as u32;
+        let at =
+            |origin: u32, p: u32| ((f64::from(origin) + f64::from(p * d) / f64::from(n)) * self.scale + 1e-6) as u32;
         (at(self.window.0, x), at(self.window.1, y))
     }
 
@@ -531,8 +546,16 @@ impl Session {
         self.input.set_mods(mask)
     }
 
+    pub fn key(&mut self, code: u32, down: bool) -> Result<(), String> {
+        self.input.key(code, down)
+    }
+
     pub fn tap(&mut self, code: u32) -> Result<(), String> {
         self.input.tap(code)
+    }
+
+    pub fn text(&mut self, text: &str) -> Result<(), String> {
+        self.input.text(text)
     }
 }
 

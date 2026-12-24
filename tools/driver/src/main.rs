@@ -10,13 +10,24 @@
 //!
 //! ```text
 //! cargo run --release -- smoke --exe <paintSimple> [--backend wayland|x11] [--scale 1|1.8] [--size 1600x1000]
+//! cargo run --release -- tools --exe <paintSimple> [--backend wayland|x11] [--scale 1|1.8] [--only <scenario>]
 //! cargo test
 //! ```
 //!
-//! `smoke` without `--backend` or `--scale` runs both of each, side by side.
+//! `smoke` and `tools` without `--backend` or `--scale` run both of each, side
+//! by side. `tools` draws with every tool through the window and through
+//! `paint-core` and compares the saved pictures (`tools.rs`).
 
+/// The program's own text renderer and fonts, for the direct run.
+#[path = "../../../crates/app/src/fonts.rs"]
+#[allow(dead_code)]
+mod fonts;
 mod input;
+mod scenarios;
 mod session;
+#[path = "../../../crates/app/src/text.rs"]
+mod text;
+mod tools;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -24,14 +35,15 @@ use std::time::Instant;
 
 use session::{Backend, Session};
 
-const USAGE: &str = "usage: driver smoke --exe <paintSimple> [--backend wayland|x11] [--scale S] [--size WxH]";
+const USAGE: &str = "usage: driver smoke|tools --exe <paintSimple> [--backend wayland|x11] [--scale S]\n\
+                     smoke: [--size WxH]; tools: [--only <scenario>]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         // Not for people: the process that cleans up after a session.
         Some("reap") if args.len() == 2 => session::reap(Path::new(&args[1])),
-        Some("smoke") => smoke(&args[1..]),
+        Some(command @ ("smoke" | "tools")) => sessions(command, &args[1..]),
         _ => Err(USAGE.into()),
     };
     match result {
@@ -43,11 +55,13 @@ fn main() -> ExitCode {
     }
 }
 
-fn smoke(args: &[String]) -> Result<(), String> {
+/// Runs `command` in a session of each backend and scale, side by side.
+fn sessions(command: &str, args: &[String]) -> Result<(), String> {
     let mut exe = None;
     let mut backends = vec![Backend::Wayland, Backend::X11];
     let mut scales = vec![1.0, 1.8];
     let mut size = (1600, 1000);
+    let mut only = None;
     let mut it = args.iter();
     while let Some(option) = it.next() {
         let value = it.next().ok_or(USAGE)?;
@@ -61,7 +75,8 @@ fn smoke(args: &[String]) -> Result<(), String> {
                 }]
             }
             "--scale" => scales = vec![value.parse().map_err(|_| USAGE)?],
-            "--size" => {
+            "--only" if command == "tools" => only = Some(value.as_str()),
+            "--size" if command == "smoke" => {
                 let (w, h) = value.split_once('x').ok_or(USAGE)?;
                 size = (w.parse().map_err(|_| USAGE)?, h.parse().map_err(|_| USAGE)?);
             }
@@ -77,6 +92,11 @@ fn smoke(args: &[String]) -> Result<(), String> {
             .map(|(backend, scale)| {
                 let exe = &exe;
                 scope.spawn(move || {
+                    if command == "tools" {
+                        let (failed, report) = tools::run(exe, backend, scale, only);
+                        print!("{report}");
+                        return failed;
+                    }
                     let t = Instant::now();
                     let result = smoke_one(exe, backend, scale, size);
                     let secs = t.elapsed().as_secs_f32();
@@ -90,8 +110,8 @@ fn smoke(args: &[String]) -> Result<(), String> {
             .collect();
         runs.into_iter().any(|run| run.join().unwrap_or(true))
     });
-    println!("smoke: {:.1} s", started.elapsed().as_secs_f32());
-    if failed { Err("smoke failed".into()) } else { Ok(()) }
+    println!("{command}: {:.1} s", started.elapsed().as_secs_f32());
+    if failed { Err(format!("{command} failed")) } else { Ok(()) }
 }
 
 fn smoke_one(exe: &Path, backend: Backend, scale: f64, size: (u32, u32)) -> Result<(), String> {
