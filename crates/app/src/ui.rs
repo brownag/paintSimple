@@ -1303,8 +1303,11 @@ fn input(e: &Event) {
 
 /// What a file window's own loop does with what happens: all but the
 /// timers. `files::exit` ignores a request to close meanwhile.
-fn idle(e: Event) {
-    event(e);
+fn idle(window: window::Id, e: Event) {
+    // Popups and dialogs are their own loops' to answer.
+    if window == window::MAIN {
+        event(e);
+    }
     flush();
 }
 
@@ -1378,8 +1381,11 @@ pub(crate) fn run(args: Args, settings: Settings, editor: Editor) -> Result<(), 
             flush();
         }
         let Some((false, until)) = with_app(|a| (a.quit, a.timers.earliest())) else { break };
-        for e in window::wait(until) {
-            event(e);
+        for (window, e) in window::wait(until) {
+            // Nothing opens popups or dialogs yet.
+            if window == window::MAIN {
+                event(e);
+            }
         }
         run_timers(Instant::now());
     }
