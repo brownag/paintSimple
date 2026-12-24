@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use paint_core::Mods;
@@ -234,7 +234,65 @@ fn init() -> bool {
         SDL_SetHint(SDL_HINT_WINDOWS_CLOSE_ON_ALT_F4, c"0".as_ptr());
         let version = c_string(env!("CARGO_PKG_VERSION"));
         SDL_SetAppMetadata(c"paintSimple".as_ptr(), version.as_ptr(), c"paintSimple".as_ptr());
-        SDL_WasInit(SDL_INIT_VIDEO).0 != 0 || SDL_InitSubSystem(SDL_INIT_VIDEO)
+        let started = SDL_WasInit(SDL_INIT_VIDEO).0 != 0 || SDL_InitSubSystem(SDL_INIT_VIDEO);
+        #[cfg(target_os = "linux")]
+        if started && CStr::from_ptr(SDL_GetCurrentVideoDriver()) == c"x11" {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                set_x_error_handler(report_x_error);
+            });
+        }
+        started
+    }
+}
+
+/// Xlib's `XErrorEvent`.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct XError {
+    kind: c_int,
+    display: *mut c_void,
+    resource: std::ffi::c_ulong,
+    serial: std::ffi::c_ulong,
+    code: u8,
+    request: u8,
+    minor: u8,
+}
+
+#[cfg(target_os = "linux")]
+type XErrorHandler = unsafe extern "C" fn(*mut c_void, *const XError) -> c_int;
+
+/// Says what went wrong and goes on. Xlib's own handler ends the program, and
+/// the picture with it, and an error can come of no fault of ours: the
+/// wake-ups go over a connection of their own, which the server may read after
+/// the window's end.
+#[cfg(target_os = "linux")]
+unsafe extern "C" fn report_x_error(_: *mut c_void, error: *const XError) -> c_int {
+    use std::io::Write;
+    // SAFETY: Xlib passes an error that lives for the call.
+    let e = unsafe { &*error };
+    // Not `eprintln!`, which panics where nothing can be written.
+    let _ = writeln!(std::io::stderr(), "paintSimple: X error {} (request {}.{})", e.code, e.request, e.minor);
+    0
+}
+
+/// Sets Xlib's error handler, which is one for all connections, and returns the
+/// one before; `None` where Xlib cannot be loaded. SDL sets handlers of its own
+/// for a while and then puts back the one it found.
+#[cfg(target_os = "linux")]
+fn set_x_error_handler(handler: XErrorHandler) -> Option<Option<XErrorHandler>> {
+    type SetErrorHandler = unsafe extern "C" fn(Option<XErrorHandler>) -> Option<XErrorHandler>;
+    // SAFETY: C strings. The function is Xlib's `XSetErrorHandler`, of that
+    // type, and the library is never unloaded, so that it and the handler it
+    // keeps stay good for the program's life.
+    unsafe {
+        let x11 = SDL_LoadObject(c"libX11.so.6".as_ptr());
+        if x11.is_null() {
+            return None;
+        }
+        let found = SDL_LoadFunction(x11, c"XSetErrorHandler".as_ptr())?;
+        let set = std::mem::transmute::<unsafe extern "C" fn(), SetErrorHandler>(found);
+        Some(set(Some(handler)))
     }
 }
 
@@ -313,7 +371,7 @@ pub fn open(o: &Options) -> Result<(), String> {
         let renderer = SDL_CreateRenderer(window, null());
         if renderer.is_null() {
             let e = error();
-            SDL_DestroyWindow(window);
+            destroy_window(window);
             return Err(e);
         }
         SDL_SetRenderVSync(renderer, 0);
@@ -370,6 +428,8 @@ pub fn close() {
         return;
     }
     destroy(MAIN);
+    // A wake-up reads the video system too.
+    let _held = hold_wake_ups();
     // SAFETY: every window made through SDL is destroyed.
     unsafe { SDL_QuitSubSystem(SDL_INIT_VIDEO) };
 }
@@ -398,7 +458,7 @@ fn destroy(id: Id) {
             SDL_DestroyTexture(w.texture.0);
         }
         SDL_DestroyRenderer(w.renderer);
-        SDL_DestroyWindow(w.handle);
+        destroy_window(w.handle);
     }
     // What the dialog had lent to the windows under it goes back.
     if let (false, Some(owner)) = (w.popup, w.owner) {
@@ -461,7 +521,7 @@ fn adopt(window: *mut SDL_Window, owner: Id, popup: bool) -> Result<Id, String> 
         let renderer = SDL_CreateRenderer(window, null());
         if renderer.is_null() {
             let e = error();
-            SDL_DestroyWindow(window);
+            destroy_window(window);
             return Err(e);
         }
         SDL_SetRenderVSync(renderer, 0);
@@ -743,8 +803,33 @@ pub fn now() -> Duration {
     Duration::from_nanos(unsafe { SDL_GetTicksNS() })
 }
 
+/// Held while another thread's wake-up is sent, and while what it is sent to
+/// goes.
+static WAKE: Mutex<()> = Mutex::new(());
+
+/// Waits until no wake-up is being sent, and lets none start while held.
+fn hold_wake_ups() -> MutexGuard<'static, ()> {
+    // There is nothing behind the lock that a panic could leave half done.
+    WAKE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// SDL sends a wake-up to the newest window, which it reads before it sends:
+/// destroyed in between, that is a use after free, and on X11 a `BadWindow`
+/// error too. A wake-up that starts later cannot name the window, since SDL
+/// names one only while the main thread waits.
+///
+/// # Safety
+///
+/// `window` is live, and is not used again.
+unsafe fn destroy_window(window: *mut SDL_Window) {
+    let _held = hold_wake_ups();
+    // SAFETY: the caller's.
+    unsafe { SDL_DestroyWindow(window) };
+}
+
 /// Makes [`wait`] return [`Event::Wake`]. Any thread may call this.
 pub fn wake() {
+    let _held = hold_wake_ups();
     let mut e = SDL_Event { user: SDL_UserEvent { r#type: SDL_EVENT_USER.0, ..Default::default() } };
     // SAFETY: SDL copies the event, and takes it from any thread.
     unsafe { SDL_PushEvent(&mut e) };
@@ -1954,6 +2039,92 @@ mod tests {
             }
             _ => 0xFFC0_C0C0,
         }
+    }
+
+    /// Wakes the loop from another thread again and again while popups open and
+    /// close, which on X11 ended the program. Run it only in a sway of one's
+    /// own. It is short because sway 1.9 segfaults sooner or later under so
+    /// many windows, wake-ups or none, and the X server goes with it: a broken
+    /// X connection is that.
+    #[test]
+    #[ignore = "opens a window: run it in a private sway"]
+    fn wakes_while_popups_close() {
+        assert!(std::env::var_os("PAINTSIMPLE_PRIVATE_SWAY").is_some(), "not in a private sway");
+        // SAFETY: as in `shows_in_a_private_sway`.
+        unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", "disabled:") };
+        open(&Options {
+            title: "window test".to_string(),
+            size: Some((600, 400)),
+            position: None,
+            min_size: (100, 100),
+            maximized: false,
+            topmost: false,
+            activate: true,
+        })
+        .unwrap();
+        show();
+        draw(MAIN);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
+        // Pauses of uneven length up to a millisecond, so that the main thread
+        // gets to wait, and a wake-up to fall at any point of its turn. The
+        // other threads make the processor take the waker off in the middle.
+        let waker = std::thread::spawn(move || {
+            let mut n = 0u64;
+            while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                wake();
+                n = n.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let pause = Duration::from_micros((n >> 40) % 1000);
+                let from = Instant::now();
+                while from.elapsed() < pause {}
+            }
+        });
+        let busy: Vec<_> = (0..2 * std::thread::available_parallelism().map_or(8, usize::from))
+            .map(|_| {
+                let stopped = stop.clone();
+                std::thread::spawn(move || while !stopped.load(std::sync::atomic::Ordering::Relaxed) {})
+            })
+            .collect();
+        let end = Instant::now() + Duration::from_secs(2);
+        let mut popups = 0;
+        while Instant::now() < end {
+            // Mostly bare popups, which come and go fast enough to meet a
+            // wake-up; now and then one as the menus have it.
+            let real = (popups % 100 == 0)
+                .then(|| open_popup(MAIN, RECT { left: 20, top: 20, right: 120, bottom: 120 }).unwrap());
+            // SAFETY: a live parent; the window is destroyed once, below.
+            let bare = unsafe {
+                SDL_CreatePopupWindow(handle(), 20, 20, 100, 100, SDL_WINDOW_POPUP_MENU | SDL_WINDOW_NOT_FOCUSABLE)
+            };
+            assert!(!bare.is_null(), "{}", error());
+            if let Some(popup) = real {
+                draw(popup);
+            }
+            for i in 0..popups % 4 + 1 {
+                wait(Some(Instant::now() + Duration::from_micros(300 * (popups + i) % 2000)));
+            }
+            // SAFETY: made above.
+            unsafe { destroy_window(bare) };
+            if let Some(popup) = real {
+                close_window(popup);
+            }
+            popups += 1;
+            if popups % 100 == 0 {
+                println!("{popups} popups");
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        waker.join().unwrap();
+        busy.into_iter().for_each(|t| t.join().unwrap());
+        println!("done: {popups} popups");
+        // SDL's own handlers of the meantime are gone again.
+        #[cfg(target_os = "linux")]
+        // SAFETY: a static C string.
+        if unsafe { CStr::from_ptr(SDL_GetCurrentVideoDriver()) } == c"x11" {
+            let ours = set_x_error_handler(report_x_error).flatten().map(|f| f as *const () as usize);
+            assert_eq!(ours, Some(report_x_error as *const () as usize));
+        }
+        close();
     }
 
     /// Draws [`pattern`] over the whole of a window.
