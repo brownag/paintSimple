@@ -15,15 +15,13 @@
 
 use std::cell::RefCell;
 
-use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::Graphics::Gdi::{DT_LEFT, DT_SINGLELINE, DT_VCENTER};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
-};
-
 use crate::draw::{Align, Painter, inset, rc, xywh};
 use crate::panel::{self, Action, Control, Event, Form, IDCANCEL, IDOK, Kind, Logic, Mouse, Spec};
+use crate::sys::{
+    DT_LEFT, DT_SINGLELINE, DT_VCENTER, RECT, VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
+};
 use crate::widgets::Filter;
+use crate::window;
 
 /// Windows 98 SE's basic colours, as jspaint grabbed them from the screen.
 const BASIC: [u32; 48] = [
@@ -448,7 +446,13 @@ impl Logic for EditColors {
 }
 
 /// Runs the dialog from `initial` (0xAARRGGBB); the chosen colour.
-pub fn run(owner: HWND, initial: u32) -> Option<u32> {
+pub fn run(owner: window::Id, initial: u32) -> Option<u32> {
+    let (spec, controls, focus, logic) = dialog(initial);
+    panel::modal(owner, spec, controls, Some(focus), logic).result
+}
+
+/// The dialog as it opens: its window, controls, focus and logic.
+fn dialog(initial: u32) -> (Spec, Vec<Control>, u32, EditColors) {
     let initial = initial & 0xFF_FFFF;
     let mut ec = EditColors {
         h: 0.0,
@@ -516,8 +520,16 @@ pub fn run(owner: HWND, initial: u32) -> Option<u32> {
     form.controls = controls;
     ec.show(&mut form, &[0, 1, 2, 3, 4, 5]);
     let controls = std::mem::take(&mut form.controls);
-    let spec = Spec::dialog("Edit Colors", FOLDED_W, HEIGHT);
-    panel::modal(owner, spec, controls, Some(focus), ec).result
+    (Spec::dialog("Edit Colors", FOLDED_W, HEIGHT), controls, focus, ec)
+}
+
+/// The dialog with its right side showing, for the pictures of it.
+#[cfg(test)]
+pub(crate) fn show_unfolded(owner: window::Id, initial: u32) {
+    let (_, controls, focus, mut ec) = dialog(initial);
+    let mut form = Form::new(controls, 1);
+    ec.open(&mut form);
+    panel::modal(owner, Spec::dialog("Edit Colors", OPEN_W, HEIGHT), form.controls, Some(focus), ec);
 }
 
 #[cfg(test)]
@@ -578,5 +590,29 @@ mod tests {
         assert_eq!(ec.place_at(BASIC_GRID, 3 + 21, 3, 1), None, "the gap between boxes");
         assert_eq!(ec.place_at(BASIC_GRID, (3 + 7 * 25 + 19) * 2, (3 + 5 * 22 + 16) * 2, 2), Some(47));
         assert_eq!(ec.place_at(CUSTOM_GRID, 3, 3 + 2 * 22, 1), None, "two rows only");
+    }
+
+    /// Typed values set the colour, ones out of range are pulled in; OK
+    /// gives the colour and Cancel none.
+    #[test]
+    fn typed_fields_clamp_and_ok_gives_the_colour() {
+        let (_, controls, _, mut ec) = dialog(0xFF00_0000);
+        let mut form = Form::new(controls, 1);
+        ec.event(&mut form, DEFINE, Event::Click);
+        for (k, text, shown) in [(3, "999", "255"), (4, "128", "128"), (5, "0", "0")] {
+            form.set_text(FIELDS[k], text);
+            ec.event(&mut form, FIELDS[k], Event::Changed);
+            assert_eq!(form.text(FIELDS[k]), shown);
+        }
+        form.set_text(FIELDS[0], "400");
+        ec.event(&mut form, FIELDS[0], Event::Changed);
+        assert_eq!(form.text(FIELDS[0]), "360");
+        assert!(matches!(ec.event(&mut form, IDOK, Event::Click), Action::Close));
+        assert_eq!(ec.result, Some(0xFF00_0000 | ec.rgb()));
+
+        let (_, controls, _, mut ec) = dialog(0xFF12_3456);
+        let mut form = Form::new(controls, 1);
+        assert!(matches!(ec.event(&mut form, IDCANCEL, Event::Click), Action::Close));
+        assert_eq!(ec.result, None);
     }
 }
