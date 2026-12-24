@@ -164,6 +164,10 @@ struct Window {
     popup: bool,
     /// A dialog is hidden until it has a picture.
     hidden: bool,
+    /// Whether it has the keyboard, as of the events taken.
+    focus: bool,
+    /// What [`text_input_to`] last asked for it: on, with the caret's place.
+    text: Option<Option<RECT>>,
     handle: *mut SDL_Window,
     renderer: *mut SDL_Renderer,
     /// The picture shown and its size; null until [`present_to`].
@@ -182,6 +186,8 @@ thread_local! {
     /// The modifiers as of the last key event handled.
     static MODS: Cell<Mods> = Cell::new(Mods::default());
     static IDLE: Cell<Option<Idle>> = const { Cell::new(None) };
+    /// The dialog a press elsewhere raised, and when to see whether it did.
+    static RAISED: Cell<Option<(Id, Instant)>> = const { Cell::new(None) };
 }
 
 fn with_window<R>(id: Id, f: impl FnOnce(&mut Window) -> R) -> Option<R> {
@@ -321,6 +327,8 @@ pub fn open(o: &Options) -> Result<(), String> {
                 owner: None,
                 popup: false,
                 hidden: false,
+                focus: false,
+                text: None,
                 handle: window,
                 renderer,
                 texture: (null_mut(), 0, 0),
@@ -392,6 +400,10 @@ fn destroy(id: Id) {
         SDL_DestroyRenderer(w.renderer);
         SDL_DestroyWindow(w.handle);
     }
+    // What the dialog had lent to the windows under it goes back.
+    if let (false, Some(owner)) = (w.popup, w.owner) {
+        lend_text(owner);
+    }
 }
 
 /// Closes a window and those it owns; [`MAIN`] is [`close`].
@@ -462,6 +474,8 @@ fn adopt(window: *mut SDL_Window, owner: Id, popup: bool) -> Result<Id, String> 
                 owner: Some(owner),
                 popup,
                 hidden: !popup,
+                focus: false,
+                text: None,
                 handle: window,
                 renderer,
                 texture: (null_mut(), 0, 0),
@@ -540,6 +554,8 @@ pub fn open_dialog(owner: Id, title: &str, w: i32, h: i32, hit: fn(i32, i32) -> 
         SDL_SetWindowModal(window, true);
     }
     set_window_hit_test(window, hit);
+    // No text is asked for yet, under it neither.
+    lend_text(id);
     Ok(id)
 }
 
@@ -552,8 +568,7 @@ pub fn resize_dialog(id: Id, w: i32, h: i32) {
 }
 
 /// Brings a window to the front and asks for the keyboard. Not for popups.
-/// The system may refuse: sway does, by default, and a press on a floating
-/// main window leaves it over its dialog.
+/// The system may refuse: sway does, by default, see [`wait_nested`].
 pub fn raise(id: Id) {
     // SAFETY: a live window or null.
     unsafe { SDL_RaiseWindow(handle_of(id)) };
@@ -820,6 +835,9 @@ fn convert(e: &SDL_Event, out: &mut Vec<(Id, Event)>) {
         | SDL_EVENT_WINDOW_CLOSE_REQUESTED => {
             // SAFETY: the type says which member the event is.
             let Some((id, _)) = find(unsafe { e.window.windowID }) else { return };
+            if matches!(kind, SDL_EVENT_WINDOW_FOCUS_GAINED | SDL_EVENT_WINDOW_FOCUS_LOST) {
+                with_window(id, |w| w.focus = kind == SDL_EVENT_WINDOW_FOCUS_GAINED);
+            }
             let what = match kind {
                 SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED => Event::Resized,
                 SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED => Event::ScaleChanged,
@@ -992,11 +1010,31 @@ pub fn text_input(on: bool, caret: Option<RECT>) {
     text_input_to(MAIN, on, caret);
 }
 
-/// [`text_input`] for a given window.
+/// [`text_input`] for a given window. What a dialog asks holds for the windows
+/// under it too, until it closes: the keyboard may be with one of them.
 pub fn text_input_to(id: Id, on: bool, caret: Option<RECT>) {
-    let window = handle_of(id);
+    with_window(id, |w| w.text = on.then_some(caret));
+    // Under a dialog it is kept for when the dialog closes.
+    let covered = WINDOWS.with(|w| w.borrow().iter().any(|w| !w.popup && w.owner == Some(id)));
+    if !covered {
+        lend_text(id);
+    }
+}
+
+/// Gives `from`, and if it is a dialog every window under it, the text input
+/// asked for `from`.
+fn lend_text(from: Id) {
+    let Some(text) = with_window(from, |w| w.text) else { return };
+    let mut next = Some(from);
+    while let Some(id) = next {
+        start_text(handle_of(id), text);
+        next = with_window(id, |w| w.owner.filter(|_| !w.popup)).flatten();
+    }
+}
+
+fn start_text(window: *mut SDL_Window, text: Option<Option<RECT>>) {
     let f = factor(window);
-    let area = caret.map(|r| SDL_Rect {
+    let area = text.flatten().map(|r| SDL_Rect {
         x: to_point(r.left, f),
         y: to_point(r.top, f),
         w: to_point(r.right - r.left, f),
@@ -1004,7 +1042,7 @@ pub fn text_input_to(id: Id, on: bool, caret: Option<RECT>) {
     });
     // SAFETY: a live window or null; the rectangle lives for the call.
     unsafe {
-        if on {
+        if text.is_some() {
             SDL_SetTextInputArea(window, area.as_ref().map_or(null(), std::ptr::from_ref), 0);
             SDL_StartTextInput(window);
         } else {
@@ -1251,26 +1289,79 @@ fn belongs(mut id: Id, own: Id) -> bool {
     true
 }
 
+/// Whether any window of the program has the keyboard.
+fn program_focused() -> bool {
+    WINDOWS.with(|w| w.borrow().iter().any(|w| w.focus))
+}
+
+/// How long a raised dialog has to get the keyboard.
+const RAISE_WAIT: Duration = Duration::from_millis(100);
+
+/// Raises `own` after a press elsewhere, and remembers to look.
+fn raise_for_press(own: Id) {
+    if RAISED.get().is_none_or(|(id, _)| id != own) {
+        raise(own);
+        RAISED.set(Some((own, Instant::now() + RAISE_WAIT)));
+    }
+}
+
+/// A raise that was refused (sway) may leave `own` under a floating main
+/// window, where the program looks frozen. A window shown anew is on top and
+/// has the keyboard, at the price of its place.
+fn show_anew_if_not_raised(own: Id) {
+    if !RAISED.get().is_some_and(|(id, at)| id == own && Instant::now() >= at) {
+        return;
+    }
+    RAISED.set(None);
+    let Some((window, false)) = with_window(own, |w| (w.handle, w.focus || w.hidden)) else { return };
+    // SAFETY: a live window. Its parent, modality, hit test and text input
+    // stay with it.
+    unsafe {
+        SDL_HideWindow(window);
+        SDL_ShowWindow(window);
+    }
+    show_again(own);
+}
+
 /// One step of a loop of its own, under a dialog (`own`) or a system window
 /// (`None`). Waits as [`wait`] does, `until` included, then returns what
 /// happened to `own` and its popups, which may be nothing.
 ///
-/// Of the rest: input is dropped, but a press raises `own`; another window's
-/// picture is shown again here; and all else, [`Event::Wake`] included, goes
-/// to [`set_idle`]'s function. A request to close another window is ignored:
-/// under a dialog it is dropped here, under a system window the function gets
-/// it and ignores it.
+/// Under a dialog the program's other windows may still get the keyboard (under
+/// sway it follows the pointer), so their keys and text are returned as
+/// `own`'s, and `own` gets [`Event::Focus`] only as the program as a whole
+/// loses the keyboard or gets it back. A press on another window raises `own`;
+/// if it has not the keyboard soon after, it is hidden and shown again.
+///
+/// Of the rest: input is dropped; another window's picture is shown again here;
+/// and all else, [`Event::Wake`] included, goes to [`set_idle`]'s function. A
+/// request to close another window is ignored: under a dialog it is dropped
+/// here, under a system window the function gets it and ignores it.
 pub fn wait_nested(own: Option<Id>, until: Option<Instant>) -> Vec<(Id, Event)> {
+    let look = RAISED.get().filter(|&(id, _)| own == Some(id)).map(|(_, at)| at);
+    let focused = program_focused();
     let mut mine = Vec::new();
-    for (id, e) in wait(until) {
-        if own.is_some_and(|own| belongs(id, own)) {
-            mine.push((id, e));
-            continue;
+    for (id, e) in wait([until, look].into_iter().flatten().min()) {
+        if let Some(own) = own {
+            if matches!(e, Event::Focus(true)) && id == own {
+                // The raise worked.
+                RAISED.set(None);
+            }
+            if belongs(id, own) {
+                if !matches!(e, Event::Focus(_)) {
+                    mine.push((id, e));
+                }
+                continue;
+            }
+            if matches!(e, Event::Key { .. } | Event::Text(_)) {
+                mine.push((own, e));
+                continue;
+            }
         }
         match e {
             Event::Button { down: true, .. } => {
                 if let Some(own) = own {
-                    raise(own);
+                    raise_for_press(own);
                 }
             }
             Event::Move { .. } | Event::Button { .. } | Event::Wheel { .. } | Event::Key { .. } | Event::Text(_) => {}
@@ -1282,6 +1373,13 @@ pub fn wait_nested(own: Option<Id>, until: Option<Instant>) -> Vec<(Id, Event)> 
                 }
             }
         }
+    }
+    if let Some(own) = own {
+        let now = program_focused();
+        if now != focused {
+            mine.push((own, Event::Focus(now)));
+        }
+        show_anew_if_not_raised(own);
     }
     mine
 }
@@ -1558,6 +1656,12 @@ mod tests {
             assert_eq!(wait_nested(Some(inner), Some(until)), []);
         }
 
+        keys_and_focus_under_a_dialog(dialog, inner);
+        let dialog = open_dialog(MAIN, "again", 40, 30, |_, _| HTCLIENT).unwrap();
+        let popup = open_popup(dialog, RECT { left: 5, top: 6, right: 25, bottom: 16 }).unwrap();
+        let inner = open_dialog(dialog, "box", 20, 20, |_, _| HTCLIENT).unwrap();
+        drain();
+
         // Closing takes what a window owns along, and drops what is queued.
         push(SDL_Event { key: key(popup) });
         push(SDL_Event { key: key(inner) });
@@ -1740,6 +1844,92 @@ mod tests {
         assert!(WINDOWS.with(|w| w.borrow().is_empty()));
     }
 
+    fn keys_and_focus_under_a_dialog(dialog: Id, inner: Id) {
+        close_window(inner);
+        let main = with(|w| w.sdl).unwrap();
+        let drain = || while !wait(Some(Instant::now())).is_empty() {};
+        let window = |r#type, id| SDL_Event { window: SDL_WindowEvent { r#type, windowID: id, ..Default::default() } };
+        let gained = |sdl| push(window(SDL_EVENT_WINDOW_FOCUS_GAINED, sdl));
+        let lost = |sdl| push(window(SDL_EVENT_WINDOW_FOCUS_LOST, sdl));
+        let step = || wait_nested(Some(dialog), Some(Instant::now()));
+        let of_dialog = SDL_WindowID(dialog.0);
+
+        // Typing at the main window is the dialog's.
+        drain();
+        push(SDL_Event {
+            key: SDL_KeyboardEvent {
+                r#type: SDL_EVENT_KEY_DOWN,
+                windowID: main,
+                key: SDLK_A,
+                down: true,
+                ..Default::default()
+            },
+        });
+        push(SDL_Event {
+            text: SDL_TextInputEvent {
+                r#type: SDL_EVENT_TEXT_INPUT,
+                windowID: main,
+                text: c"a".as_ptr(),
+                ..Default::default()
+            },
+        });
+        let got = step();
+        assert!(matches!(got[..], [(a, Event::Key { .. }), (b, Event::Text(_))] if a == dialog && b == dialog));
+
+        // The keyboard moving between the program's windows is not told.
+        lost(main);
+        gained(of_dialog);
+        drain();
+        lost(of_dialog);
+        gained(main);
+        assert_eq!(step(), []);
+        lost(main);
+        assert_eq!(step(), [(dialog, Event::Focus(false))]);
+        gained(main);
+        assert_eq!(step(), [(dialog, Event::Focus(true))]);
+
+        // A press elsewhere, and no keyboard after it: shown anew.
+        push(SDL_Event {
+            button: SDL_MouseButtonEvent {
+                r#type: SDL_EVENT_MOUSE_BUTTON_DOWN,
+                windowID: main,
+                button: SDL_BUTTON_LEFT as u8,
+                down: true,
+                ..Default::default()
+            },
+        });
+        step();
+        assert!(RAISED.get().is_some());
+        let end = Instant::now() + Duration::from_secs(2);
+        while RAISED.get().is_some() {
+            assert!(Instant::now() < end);
+            wait_nested(Some(dialog), Some(end));
+        }
+        // SAFETY: a live window.
+        assert!(unsafe { SDL_GetWindowFlags(handle_of(dialog)) } & SDL_WINDOW_HIDDEN == 0);
+        drain();
+
+        // What a dialog asks of text input holds under it, and the main
+        // window gets its own back.
+        // SAFETY: a live window or null.
+        let typing = |id| unsafe { SDL_TextInputActive(handle_of(id)) };
+        text_input_to(dialog, true, None);
+        assert!(typing(dialog) && typing(MAIN));
+        text_input(false, None);
+        assert!(typing(MAIN));
+        let over = open_dialog(dialog, "over", 8, 8, |_, _| HTCLIENT).unwrap();
+        assert!(!typing(dialog) && !typing(MAIN));
+        close_window(over);
+        assert!(typing(dialog) && typing(MAIN));
+        text_input(true, None);
+        text_input_to(dialog, false, None);
+        assert!(!typing(MAIN));
+        close_window(dialog);
+        assert!(typing(MAIN));
+        text_input(false, None);
+        assert!(!typing(MAIN));
+    }
+
     /// The pattern of [`shows_in_a_private_sway`], which the script that runs
     /// it computes too.
     fn pattern(x: i32, y: i32, w: i32, h: i32) -> u32 {
@@ -1766,7 +1956,9 @@ mod tests {
     /// Shows a pattern for thirty seconds and prints what happens. A right
     /// press opens a popup past the right edge, a left press in it closes it
     /// while the button is down; a middle press opens a dialog, which its top
-    /// drags and any later press in the main window raises; F toggles fullscreen. Run it only in a sway of one's own.
+    /// drags and any later press in the main window raises; F toggles fullscreen.
+    /// With `PAINTSIMPLE_NESTED` set, the dialog is waited under as a real one
+    /// is. Run it only in a sway of one's own.
     #[test]
     #[ignore = "opens a window: run it in a private sway"]
     fn shows_in_a_private_sway() {
@@ -1797,7 +1989,11 @@ mod tests {
                 last = (w, h);
             }
             draw(MAIN);
-            for (id, e) in wait(Some(end)) {
+            let events = match dialog {
+                Some(d) if std::env::var_os("PAINTSIMPLE_NESTED").is_some() => wait_nested(Some(d), Some(end)),
+                _ => wait(Some(end)),
+            };
+            for (id, e) in events {
                 let name = match Some(id) {
                     _ if id == MAIN => "main",
                     i if i == popup => "popup",
@@ -1837,6 +2033,7 @@ mod tests {
                                 // SAFETY: a live window.
                                 let flags = unsafe { SDL_GetWindowFlags(handle_of(d)) };
                                 println!("dialog size {:?} modal {}", size_of(d), flags & SDL_WINDOW_MODAL != 0);
+                                text_input_to(d, true, None);
                                 dialog = Some(d);
                             }
                             // As `wait_nested` does; sway lets the press
@@ -1853,7 +2050,18 @@ mod tests {
                         set_fullscreen(!is_fullscreen());
                         println!("fullscreen {} size {:?}", is_fullscreen(), size());
                     }
-                    Event::Exposed if id != MAIN => draw(id),
+                    Event::Exposed if id != MAIN => {
+                        draw(id);
+                        // SAFETY: a live window or null.
+                        unsafe {
+                            println!(
+                                "{name} exposed: modal {} parent {} typing {}",
+                                SDL_GetWindowFlags(handle_of(id)) & SDL_WINDOW_MODAL != 0,
+                                !SDL_GetWindowParent(handle_of(id)).is_null(),
+                                SDL_TextInputActive(handle_of(id))
+                            );
+                        }
+                    }
                     Event::Wake => {}
                     other => println!("{name} {other:?}"),
                 }
