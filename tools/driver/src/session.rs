@@ -7,6 +7,10 @@
 //! included (the process is in a group of its own). It then ends every process
 //! whose `XDG_RUNTIME_DIR` is the session's and removes the session's folder.
 //! Killing that process as well would leave the session behind.
+//!
+//! A session for the Windows program has a Wine prefix in its folder. Only
+//! that prefix's server is ended, and only its server folder removed: the user
+//! may have Wine programs of their own running.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::linux::net::SocketAddrExt;
@@ -92,6 +96,14 @@ pub fn reap(dir: &Path) -> Result<(), String> {
     // The driver starts nothing before it has read this.
     println!("ready");
     let _ = std::io::stdin().read_to_end(&mut Vec::new());
+    let prefix = std::fs::metadata(dir.join(PREFIX)).ok();
+    if prefix.is_some() {
+        let mut command = Command::new("wineserver");
+        private_env(&mut command, dir);
+        wine_env(&mut command, dir);
+        // It fails when no server is left to end.
+        let _ = command.arg("-k").stderr(Stdio::null()).status();
+    }
     for signal in [Signal::TERM, Signal::KILL] {
         let start = Instant::now();
         let mut told = Vec::new();
@@ -111,8 +123,58 @@ pub fn reap(dir: &Path) -> Result<(), String> {
             std::thread::sleep(POLL);
         }
     }
+    // Wine keeps its server's socket outside the prefix, in a folder that
+    // stays behind.
+    if let Some(prefix) = prefix {
+        let uid = rustix::process::getuid().as_raw();
+        for server in server_dirs(uid, prefix.dev(), prefix.ino()) {
+            let _ = std::fs::remove_dir_all(server);
+        }
+    }
     // Not following links. The folder was checked to be a session's.
     std::fs::remove_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+// ---- Wine.
+
+/// The session's Wine prefix, in its folder.
+const PREFIX: &str = "wineprefix";
+
+/// What points Wine at the session's prefix and nowhere else.
+fn wine_env(command: &mut Command, dir: &Path) {
+    command
+        .env("WINEPREFIX", dir.join(PREFIX))
+        .env("WINEDEBUG", "-all")
+        // No installers of Mono or Gecko, and no entries in the desktop's menus.
+        .env("WINEDLLOVERRIDES", "mscoree,mshtml,winemenubuilder.exe=d");
+}
+
+/// The folder of the server of the prefix that is inode `ino` of device `dev`,
+/// in each place Wine may have made it: under `/run/user` where the user has a
+/// folder there (whatever `XDG_RUNTIME_DIR` says), else under `/tmp`.
+fn server_dirs(uid: u32, dev: u64, ino: u64) -> [PathBuf; 2] {
+    [format!("/run/user/{uid}/wine"), format!("/tmp/.wine-{uid}")]
+        .map(|wine| PathBuf::from(format!("{wine}/server-{dev:x}-{ino:x}")))
+}
+
+/// Makes the session's prefix, on X display `display`.
+fn make_prefix(dir: &Path, display: &str) -> Result<(), String> {
+    let log = dir.join("wine.log");
+    let io = |e: std::io::Error| format!("{}: {e}", log.display());
+    let out = std::fs::File::create(&log).map_err(io)?;
+    let mut command = Command::new("wineboot");
+    private_env(&mut command, dir);
+    wine_env(&mut command, dir);
+    // Files, not pipes: Wine's services stay and would hold a pipe open.
+    let status = command
+        .arg("-i")
+        .env("DISPLAY", display)
+        .stdin(Stdio::null())
+        .stdout(out.try_clone().map_err(io)?)
+        .stderr(out)
+        .status()
+        .map_err(|e| format!("cannot start wineboot: {e}"))?;
+    if status.success() { Ok(()) } else { Err(format!("wineboot: {status}\n{}", tail(&log))) }
 }
 
 struct Reaper {
@@ -123,6 +185,12 @@ struct Reaper {
 
 impl Reaper {
     fn start(dir: &Path) -> Result<Self, String> {
+        // A copy of the driver whose `main` lacks the `reap` case runs the
+        // whole driver as its reaper, which starts a session and a reaper of
+        // its own, without end.
+        if std::env::args().nth(1).as_deref() == Some("reap") {
+            return Err("refusing to start a reaper from a reaper".into());
+        }
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut child = Command::new(exe)
             .arg("reap")
@@ -222,6 +290,39 @@ pub struct Program {
     stdin: ChildStdin,
     lines: mpsc::Receiver<String>,
     log: PathBuf,
+    /// For a Windows program.
+    wine: Option<Windows>,
+}
+
+/// What finds a Windows program under Wine, where the process started here is
+/// not the program but waits for it.
+struct Windows {
+    /// The session's folder.
+    dir: PathBuf,
+    /// The program's file name, which is its window's class too.
+    name: String,
+}
+
+/// Ends the processes of the session in `dir` whose command line has `name`,
+/// and waits until they are gone, so that the next run finds no window of
+/// theirs.
+fn end_named(dir: &Path, name: &str) {
+    let name = name.to_ascii_lowercase();
+    let start = Instant::now();
+    loop {
+        let mut left = processes_of(dir);
+        left.retain(|pid| {
+            std::fs::read(format!("/proc/{pid}/cmdline"))
+                .is_ok_and(|c| String::from_utf8_lossy(&c).to_ascii_lowercase().contains(&name))
+        });
+        if left.is_empty() || start.elapsed() > Duration::from_secs(3) {
+            return;
+        }
+        for p in left.into_iter().filter_map(|pid| Pid::from_raw(pid as i32)) {
+            let _ = rustix::process::kill_process(p, Signal::KILL);
+        }
+        std::thread::sleep(POLL);
+    }
 }
 
 impl Program {
@@ -239,7 +340,7 @@ impl Program {
                 }
             }
         });
-        Ok(Self { child, stdin, lines, log })
+        Ok(Self { child, stdin, lines, log, wine: None })
     }
 
     /// Sends a test verb and waits for the line that answers it.
@@ -249,6 +350,9 @@ impl Program {
     }
 
     pub fn kill(&mut self) {
+        if let Some(windows) = &self.wine {
+            end_named(&windows.dir, &windows.name);
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -264,6 +368,15 @@ impl Program {
     }
 }
 
+/// A test that gives up leaves no window to be taken for the next one's.
+impl Drop for Program {
+    fn drop(&mut self) {
+        if self.wine.is_some() && !matches!(self.child.try_wait(), Ok(Some(_))) {
+            self.kill();
+        }
+    }
+}
+
 // ---- The session.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,6 +387,8 @@ pub enum Backend {
 
 /// The program's window, as sway has it.
 pub struct WindowInfo {
+    /// Sway's number for it.
+    id: u64,
     /// `xdg_shell` or `xwayland`.
     pub shell: String,
     /// x, y, width and height, in points.
@@ -282,6 +397,8 @@ pub struct WindowInfo {
 
 pub struct Session {
     pub backend: Backend,
+    /// The program is a Windows one, run under Wine.
+    pub wine: bool,
     scale: f64,
     dir: PathBuf,
     wayland: PathBuf,
@@ -343,8 +460,9 @@ fn tail(path: &Path) -> String {
 
 impl Session {
     /// A headless sway with one output of `size` pixels at `scale`, its
-    /// sockets checked, and a pointer and keyboard in it.
-    pub fn start(backend: Backend, scale: f64, size: (u32, u32)) -> Result<Self, String> {
+    /// sockets checked, and a pointer and keyboard in it. With `wine`, a Wine
+    /// prefix too.
+    pub fn start(backend: Backend, scale: f64, size: (u32, u32), wine: bool) -> Result<Self, String> {
         let dir = new_dir()?;
         let mut reaper = Reaper::start(&dir)?;
         let io = |e: std::io::Error| format!("{}: {e}", dir.display());
@@ -397,9 +515,13 @@ impl Session {
         drop(connect(&ipc, pid)?);
         check_display(&display, pid)?;
         let input = Input::new(connect(&wayland, pid)?)?;
+        if wine {
+            make_prefix(&dir, &display)?;
+        }
 
         let mut session = Self {
             backend,
+            wine,
             scale,
             dir,
             wayland,
@@ -431,7 +553,8 @@ impl Session {
     }
 
     pub fn logs(&self) -> String {
-        tail(&self.dir.join("sway.log")) + &tail(&self.dir.join("app.log"))
+        let wine = if self.wine { tail(&self.dir.join("wine.log")) } else { String::new() };
+        tail(&self.dir.join("sway.log")) + &wine + &tail(&self.dir.join("app.log"))
     }
 
     /// Empties the program's data folder and writes `settings` there.
@@ -447,29 +570,65 @@ impl Session {
     /// Starts `exe` in the session, unattended and with the session's data
     /// folder, then `args`, with `env` added.
     pub fn spawn_app(&self, exe: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<Program, String> {
-        let mut command = Command::new(exe);
+        let mut command = Command::new(if self.wine { Path::new("wine") } else { exe });
         private_env(&mut command, &self.dir);
-        match self.backend {
-            Backend::Wayland => command.env("SDL_VIDEODRIVER", "wayland").env("WAYLAND_DISPLAY", &self.wayland),
-            Backend::X11 => command.env("SDL_VIDEODRIVER", "x11").env("DISPLAY", &self.display),
-        };
+        if self.wine {
+            wine_env(&mut command, &self.dir);
+            // No `SDL_VIDEODRIVER`: to the program this is Windows. From a
+            // folder on Wine's `Z:`, the paths it is given are Linux's.
+            command.arg(exe).env("DISPLAY", &self.display).current_dir(&self.dir);
+        } else {
+            match self.backend {
+                Backend::Wayland => command.env("SDL_VIDEODRIVER", "wayland").env("WAYLAND_DISPLAY", &self.wayland),
+                Backend::X11 => command.env("SDL_VIDEODRIVER", "x11").env("DISPLAY", &self.display),
+            };
+        }
         command.envs(env.iter().copied()).arg("--unattended").arg("--data-dir").arg(self.dir.join("data")).args(args);
-        Program::spawn(command, self.dir.join("app.log"))
+        let mut program = Program::spawn(command, self.dir.join("app.log"))?;
+        if self.wine {
+            program.wine =
+                exe.file_name().map(|n| Windows { dir: self.dir.clone(), name: n.to_string_lossy().into_owned() });
+        }
+        Ok(program)
     }
 
     /// What `swaymsg -t <what>` answers.
     fn ask(&self, what: &str) -> Result<Value, String> {
+        self.swaymsg(&["-t", what])
+    }
+
+    /// What `swaymsg -r <args>` answers.
+    fn swaymsg(&self, args: &[&str]) -> Result<Value, String> {
         let mut command = Command::new("swaymsg");
         private_env(&mut command, &self.dir);
-        let out = command.env("SWAYSOCK", &self.ipc).args(["-r", "-t", what]).output().map_err(|e| e.to_string())?;
-        serde_json::from_slice(&out.stdout).map_err(|e| format!("swaymsg {what}: {e}"))
+        let out = command.env("SWAYSOCK", &self.ipc).arg("-r").args(args).output().map_err(|e| e.to_string())?;
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("swaymsg {}: {e}", args.join(" ")))
     }
 
     /// Waits for sway to show the window of `app`.
     pub fn wait_for_window(&mut self, app: &Program) -> Result<WindowInfo, String> {
         let pid = u64::from(app.child.id());
-        let window = poll("the program's window", || Ok(find_window(&self.ask("get_tree")?, pid)))?;
+        // Under Wine the window's process is not the one started here.
+        let wanted = |node: &Value| match &app.wine {
+            Some(windows) => {
+                node["window_properties"]["class"].as_str().is_some_and(|c| c.eq_ignore_ascii_case(&windows.name))
+            }
+            None => node["pid"].as_u64() == Some(pid),
+        };
+        let window = poll("the program's window", || Ok(find_window(&self.ask("get_tree")?, &wanted)))?;
         self.window = window.rect;
+        if self.wine {
+            // The program has heard of its new size once it has painted it.
+            self.settled()?;
+            // Wine can be left believing that its window is at its smallest
+            // while sway has it over the whole output, and input then goes to
+            // parts that are not where the program says. Two changes of its
+            // size tell it again.
+            for change in ["floating enable, resize set 800 600", "floating disable"] {
+                self.swaymsg(&[&format!("[con_id={}] {change}", window.id)])?;
+                self.settled()?;
+            }
+        }
         Ok(window)
     }
 
@@ -566,17 +725,17 @@ fn rect(node: &Value) -> Option<(u32, u32, u32, u32)> {
     Some((n("x")?, n("y")?, n("width")?, n("height")?))
 }
 
-/// The window of process `pid` in the tree under `node`.
-fn find_window(node: &Value, pid: u64) -> Option<WindowInfo> {
-    if node["pid"].as_u64() == Some(pid)
+/// The first window that `wanted` takes in the tree under `node`.
+fn find_window(node: &Value, wanted: &dyn Fn(&Value) -> bool) -> Option<WindowInfo> {
+    if wanted(node)
         && let Some(shell) = node["shell"].as_str()
     {
-        return Some(WindowInfo { shell: shell.to_owned(), rect: rect(node)? });
+        return Some(WindowInfo { id: node["id"].as_u64()?, shell: shell.to_owned(), rect: rect(node)? });
     }
     ["nodes", "floating_nodes"]
         .iter()
         .flat_map(|key| node[*key].as_array().into_iter().flatten())
-        .find_map(|child| find_window(child, pid))
+        .find_map(|child| find_window(child, wanted))
 }
 
 #[cfg(test)]
@@ -638,6 +797,26 @@ mod tests {
         let refused = connect(&path, std::process::id() + 1).unwrap_err();
         assert!(refused.starts_with("refusing"), "{refused}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_window_is_found_in_the_tree() {
+        let tree = serde_json::json!({"nodes": [{"floating_nodes": [
+            {"id": 5, "shell": "xwayland", "pid": 7, "window_properties": {"class": "PaintSimple.exe"},
+             "rect": {"x": 1, "y": 2, "width": 3, "height": 4}}
+        ]}]});
+        let by_class = |n: &Value| {
+            n["window_properties"]["class"].as_str().is_some_and(|c| c.eq_ignore_ascii_case("paintsimple.exe"))
+        };
+        assert_eq!(find_window(&tree, &by_class).map(|w| w.rect), Some((1, 2, 3, 4)));
+        assert!(find_window(&tree, &|n| n["pid"].as_u64() == Some(8)).is_none());
+    }
+
+    #[test]
+    fn a_wine_server_folder_is_named_by_its_prefix() {
+        let [run, tmp] = server_dirs(1000, 0x10305, 0xd0_8813);
+        assert_eq!(run, Path::new("/run/user/1000/wine/server-10305-d08813"));
+        assert_eq!(tmp, Path::new("/tmp/.wine-1000/server-10305-d08813"));
     }
 
     #[test]
