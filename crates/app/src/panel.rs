@@ -126,6 +126,9 @@ pub enum Art {
     Sprite(&'static Sprite, (i32, i32, i32, i32)),
     /// Rows of `k` (text colour) and `g` (shadow colour).
     Rows(&'static [&'static str]),
+    /// A whole sprite in its own colours in every theme, black included, for
+    /// a picture that would be unreadable recoloured.
+    Picture(&'static Sprite),
 }
 
 impl Art {
@@ -133,6 +136,7 @@ impl Art {
         match self {
             Art::Sprite(_, (_, _, w, h)) => (*w, *h),
             Art::Rows(rows) => (rows.first().map_or(0, |r| r.len() as i32), rows.len() as i32),
+            Art::Picture(sp) => (sp.w, sp.h),
         }
     }
 
@@ -145,6 +149,10 @@ impl Art {
                 Art::Sprite(sp, part) => {
                     p.sprite(sp, *part, x + s, y + s, |_| t.hilight);
                     p.sprite(sp, *part, x, y, |_| t.shadow);
+                }
+                Art::Picture(sp) => {
+                    p.sprite(sp, (0, 0, sp.w, sp.h), x + s, y + s, |_| t.hilight);
+                    p.sprite(sp, (0, 0, sp.w, sp.h), x, y, |_| t.shadow);
                 }
                 Art::Rows(rows) => {
                     p.glyph(rows, x + s, y + s, |ch| (ch != b'.').then_some(t.hilight));
@@ -160,6 +168,7 @@ impl Art {
                 b'g' => Some(t.shadow),
                 _ => None,
             }),
+            Art::Picture(sp) => p.sprite(sp, (0, 0, sp.w, sp.h), x, y, |c| c),
         }
     }
 }
