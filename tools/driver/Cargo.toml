@@ -10,6 +10,19 @@ publish = false
 [workspace]
 
 [dependencies]
+# The direct run of `tools`, with the program's own `text.rs` and `fonts.rs`
+# and what those need, at the workspace's versions and features.
+paint-core = { path = "../../crates/core" }
+harfrust = "0.16"
+resvg = { version = "0.51", default-features = false, features = [
+    "text",
+    "system-fonts",
+    "memmap-fonts",
+    "raster-images",
+] }
+skrifa = "0.50"
+# Saved pictures, read without the program's codec.
+png = "0.18"
 # memfd for the keymap, a socket's peer credentials and signals, without `unsafe`.
 rustix = { version = "1", features = ["fs", "net", "process"] }
 # What `swaymsg` answers with.

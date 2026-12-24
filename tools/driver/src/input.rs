@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_keyboard::{KeyState, KeymapFormat};
@@ -40,9 +40,7 @@ pub const KEY_A: u32 = 30;
 #[derive(Clone, Copy, Debug)]
 pub enum Button {
     Left = 0x110,
-    #[allow(dead_code, reason = "for the scenarios")]
     Right = 0x111,
-    #[allow(dead_code, reason = "for the scenarios")]
     Middle = 0x112,
 }
 
@@ -176,7 +174,14 @@ impl Input {
     pub fn key(&mut self, code: u32, down: bool) -> Result<(), String> {
         let state = if down { KeyState::Pressed } else { KeyState::Released };
         self.keyboard.key(self.time(), code, state.into());
-        self.sync()
+        self.sync()?;
+        // SDL on X11 takes a release and a press of one key less than 2 ms
+        // apart for the server's auto-repeat, and drops the release. No hand
+        // is that fast.
+        if !down {
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        Ok(())
     }
 
     /// Presses and releases modifier keys until `mask` is what is held.
@@ -199,7 +204,6 @@ impl Input {
     }
 
     /// Types printable US ASCII, new lines and tabs.
-    #[allow(dead_code, reason = "for the scenarios")]
     pub fn text(&mut self, text: &str) -> Result<(), String> {
         let held = self.mods;
         for c in text.chars() {
