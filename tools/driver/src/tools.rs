@@ -164,6 +164,8 @@ pub(crate) struct State {
     tool: usize,
     textbox: bool,
     pub(crate) menus: bool,
+    /// The window pixel of the last pointer event the program handled.
+    pointer: Option<(i32, i32)>,
     pub(crate) title: String,
 }
 
@@ -189,7 +191,65 @@ pub(crate) fn parse_state(line: &str) -> Result<State, String> {
         tool: n("tool")? as usize,
         textbox: n("textbox")? == 1,
         menus: n("menus")? == 1,
+        pointer: v["pointer"][0].as_i64().zip(v["pointer"][1].as_i64()).map(|(x, y)| (x as i32, y as i32)),
         title: v["title"].as_str().unwrap_or_default().to_owned(),
+    })
+}
+
+// ---- The pointer: `tools` and `menus` move it and press through these.
+
+/// Whether a press can land somewhere else than where the pointer was sent:
+/// Xwayland does that to the first press after the pointer jumps into a window.
+fn jumps(s: &Session) -> bool {
+    s.backend == Backend::X11 && !s.wine
+}
+
+/// Moves the pointer from `from` (`None`: not yet in this window) to `to`, and
+/// says how many moves were sent.
+pub(crate) fn go(s: &mut Session, from: Option<(u32, u32)>, to: (u32, u32)) -> Result<u64, String> {
+    // A move to where the pointer is may send nothing.
+    if from == Some(to) {
+        return Ok(0);
+    }
+    // Into a window in two moves, the last by one pixel.
+    let enter = from.is_none() && jumps(s);
+    if enter {
+        s.move_to((to.0 + 1, to.1))?;
+    }
+    s.move_to(to)?;
+    Ok(1 + u64::from(enter))
+}
+
+/// Before a press: the program must have the pointer on `to`, where it was
+/// sent, or the press is not made.
+pub(crate) fn on_target(s: &Session, app: &mut Program, to: Option<(u32, u32)>) -> Result<(), String> {
+    if !jumps(s) {
+        return Ok(());
+    }
+    let want = to.map(|(x, y)| (x as i32, y as i32));
+    let start = Instant::now();
+    loop {
+        let at = parse_state(&app.verb("state")?)?.pointer;
+        if at == want {
+            return Ok(());
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            return Err(format!("not pressing: the pointer was sent to {want:?}, the program has it at {at:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Waits until the program is idle and has heard the size sway gave its window.
+/// It can be up before that, at the size it asked for: a `layout` read then has
+/// its parts where they will not stay, and a press on one misses.
+pub(crate) fn ready(s: &Session, app: &mut Program) -> Result<(), String> {
+    let (w, h) = s.window_pixels();
+    session::poll("the program to be ready at its window's size", || {
+        let idle = parse_state(&app.verb("state")?)?.idle;
+        let line = app.verb("layout")?;
+        let layout: Value = serde_json::from_str(&line).map_err(|e| format!("layout: {e}: {line}"))?;
+        Ok((idle && layout["window"] == serde_json::json!([w, h])).then_some(()))
     })
 }
 
@@ -297,10 +357,9 @@ impl Run<'_> {
     }
 
     fn move_window(&mut self, to: (u32, u32)) -> Result<(), String> {
-        // A move to where the pointer is may send nothing.
-        if self.pointer != Some(to) {
-            self.s.move_to(to)?;
-            self.sent.moves += 1;
+        let moves = go(self.s, self.pointer, to)?;
+        if moves > 0 {
+            self.sent.moves += moves;
             self.pointer = Some(to);
             // Windows merges the moves a program has not fetched yet, and a
             // busy machine leaves them waiting longer than any pause would
@@ -313,6 +372,9 @@ impl Run<'_> {
     }
 
     fn button(&mut self, b: Press, down: bool) -> Result<(), String> {
+        if down {
+            on_target(self.s, &mut self.app, self.pointer)?;
+        }
         self.sent.buttons += 1;
         self.s.button(b, down)
     }
@@ -889,7 +951,7 @@ fn run_one(session: &mut Session, exe: &Path, scenario: &Scenario, label: &str) 
         sprays: Vec::new(),
     };
     // A file on the command line is read while the window opens.
-    session::poll("the program to be ready", || Ok(run.state()?.idle.then_some(())))?;
+    ready(run.s, &mut run.app)?;
     run.sent = run.state()?.counts;
     let result = (|| {
         for (i, step) in scenario.steps.iter().enumerate() {

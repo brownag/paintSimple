@@ -334,10 +334,9 @@ impl Run<'_> {
     // ---- Input.
 
     fn move_to(&mut self, to: (u32, u32)) -> Result<(), String> {
-        // A move to where the pointer is may send nothing.
-        if self.pointer != Some(to) {
-            self.s.move_to(to)?;
-            self.sent.moves += 1;
+        let moves = tools::go(self.s, self.pointer, to)?;
+        if moves > 0 {
+            self.sent.moves += moves;
             self.pointer = Some(to);
             // Windows merges the moves a program has not fetched yet.
             if self.s.wine {
@@ -359,6 +358,9 @@ impl Run<'_> {
     }
 
     fn button(&mut self, down: bool) -> Result<(), String> {
+        if down {
+            tools::on_target(self.s, &mut self.app, self.pointer)?;
+        }
         self.sent.buttons += 1;
         self.s.button(Button::Left, down)
     }
@@ -1018,6 +1020,8 @@ impl Run<'_> {
             Ok((at.2, at.3) == (800, 500) && layout["window"] == serde_json::json!([size.0, size.1]))
         })?;
         self.s.settled()?;
+        // The window has moved: the pointer enters it anew.
+        self.pointer = None;
         let at = self.title(TITLES[0])?;
         self.move_to(at)?;
         self.button(true)?;
@@ -1083,14 +1087,10 @@ fn part(session: &mut Session, exe: &Path, part: Part, tag: String, out: Option<
         out,
         failed: Vec::new(),
     };
-    // A busy machine leaves sway showing the window before the program has
-    // heard its size and painted it; pictures are compared from then on.
-    session::poll("the program to be ready", || {
-        let size = run.s.window_pixels();
-        let layout = run.layout()?;
-        if !run.state()?.idle || layout["window"] != serde_json::json!([size.0, size.1]) {
-            return Ok(None);
-        }
+    tools::ready(run.s, &mut run.app)?;
+    // A busy machine leaves sway showing the window before it has the program's
+    // picture; pictures are compared from then on.
+    session::poll("the window's picture", || {
         let middle = run.on_canvas((200, 150))?;
         Ok((run.s.grab()?.at(run.s.in_grab(middle)) == [255, 255, 255]).then_some(()))
     })?;
