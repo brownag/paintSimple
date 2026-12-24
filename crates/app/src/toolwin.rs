@@ -1,7 +1,7 @@
 //! The tool windows: the Fonts toolbar (View > Text Toolbar, shown while
 //! a text box is open), the document history (Edit > History) and the
 //! thumbnail (View > Zoom > Show Thumbnail). Each is a `panel` tool
-//! window; this module opens and closes them as the app's state asks and
+//! window, inside the main window; this module opens and closes them as the app's state asks and
 //! keeps what they show up to date.
 //!
 //! The history window follows jspaint's `show_document_history`
@@ -16,17 +16,13 @@ use std::collections::HashMap;
 
 use paint_core::editor::{Font, Mark};
 use paint_core::render::{Scene, render_region};
-use paint_core::{Editor, History, NodeId, Rect, Response, ToolId, View};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, DEFAULT_CHARSET, DeleteDC, EnumFontFamiliesExW, LOGFONTW, TEXTMETRICW,
-};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+use paint_core::{Editor, History, NodeId, Rect, ToolId, View};
 
 use crate::art;
 use crate::draw::Painter;
+use crate::fonts::families;
 use crate::panel::{self, Action, Art, Control, Event, Form, IDCANCEL, Item, Logic, Spec};
+use crate::sys::RECT;
 use crate::widgets::Filter;
 
 const FONTS: &str = "fonts";
@@ -34,8 +30,6 @@ const HISTORY: &str = "history";
 const THUMBNAIL: &str = "thumbnail";
 
 thread_local! {
-    /// The installed font families, listed on first use.
-    static FAMILIES: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
     /// Where each tool window was last, for the rest of the session.
     static PLACES: RefCell<HashMap<&'static str, (i32, i32)>> = RefCell::new(HashMap::new());
     static TREE_MODE: Cell<bool> = const { Cell::new(false) };
@@ -49,17 +43,12 @@ fn remember(key: &'static str) {
 
 /// Where a tool window opens: where it was, or at `(dx, dy)` (at 100%)
 /// from the main window's top-left corner.
-fn place(key: &'static str, main: HWND, dx: i32, dy: i32) -> (i32, i32) {
+fn place(key: &'static str, dx: i32, dy: i32) -> (i32, i32) {
     if let Some(p) = PLACES.with(|p| p.borrow().get(key).copied()) {
         return p;
     }
-    let mut r = RECT::default();
-    // SAFETY: plain queries on our own window.
-    let s = unsafe {
-        let _ = GetWindowRect(main, &mut r);
-        ((GetDpiForWindow(main) + 48) / 96).max(1) as i32
-    };
-    (r.left + dx * s, r.top + dy * s)
+    let s = crate::ui::scale();
+    (dx * s, dy * s)
 }
 
 fn close(key: &'static str) {
@@ -68,46 +57,33 @@ fn close(key: &'static str) {
 }
 
 /// Opens or closes the tool windows to match View's settings and the
-/// editor, and refreshes what they show.
+/// editor, and refreshes what they show. View's `parts` are the one truth
+/// about the toolbar and the thumbnail. Called with the app state free.
 pub fn sync() {
-    let main = crate::ui::main_window();
-    if main.is_invalid() {
-        return;
-    }
     let parts = crate::ui::parts();
     let Some((has_text, font)) = crate::ui::with_editor(|ed, _| (ed.has_text_box(), ed.font().clone())) else {
         return;
     };
 
     let fonts_wanted = parts.text_toolbar && has_text;
-    match (fonts_wanted, panel::tool(FONTS).is_some()) {
-        (true, false) => open_fonts(main, &font),
+    match (fonts_wanted, panel::tool(FONTS)) {
+        (true, false) => open_fonts(&font),
         (false, true) => close(FONTS),
         (true, true) => refresh_fonts(&font),
         (false, false) => {}
     }
-    match (parts.thumbnail, panel::tool(THUMBNAIL).is_some()) {
-        (true, false) => open_thumbnail(main),
+    match (parts.thumbnail, panel::tool(THUMBNAIL)) {
+        (true, false) => open_thumbnail(),
         (false, true) => close(THUMBNAIL),
         _ => {}
     }
     refresh_history(false);
 }
 
-/// After an editor event: the tool windows follow the editor.
-pub fn after_response(r: &Response) {
-    sync();
-    if r.dirty.is_some() || r.redraw_all || r.view_changed {
-        view_moved();
-    }
-}
-
 /// The view or the picture changed: the thumbnail repaints. Safe inside
-/// the app state's borrow: it only queues the repaint.
+/// the app state's borrow: it only marks the picture stale.
 pub fn view_moved() {
-    if let Some(h) = panel::tool(THUMBNAIL) {
-        panel::invalidate_window(h);
-    }
+    panel::redraw_tool(THUMBNAIL);
 }
 
 // ---- The Fonts toolbar.
@@ -154,44 +130,6 @@ const SMOOTH_ART: [&str; 11] = [
     "kkk.......kkk",
 ];
 
-unsafe extern "system" fn add_family(lf: *const LOGFONTW, _tm: *const TEXTMETRICW, _kind: u32, lp: LPARAM) -> i32 {
-    // SAFETY: EnumFontFamiliesExW passes a valid LOGFONTW, and `lp` is
-    // the address of the Vec given below, alive for the enumeration.
-    unsafe {
-        let names = &mut *(lp.0 as *mut Vec<String>);
-        let face = &(*lf).lfFaceName;
-        let n = face.iter().position(|&c| c == 0).unwrap_or(face.len());
-        let name = String::from_utf16_lossy(&face[..n]);
-        // "@" names are the same faces turned for vertical text.
-        if !name.is_empty() && !name.starts_with('@') {
-            names.push(name);
-        }
-    }
-    1
-}
-
-/// The installed font families, sorted, listed once per session.
-fn families() -> Vec<String> {
-    FAMILIES.with(|f| {
-        f.borrow_mut()
-            .get_or_insert_with(|| {
-                let mut names: Vec<String> = Vec::new();
-                let lf = LOGFONTW { lfCharSet: DEFAULT_CHARSET, ..Default::default() };
-                // SAFETY: a memory DC for the enumeration, deleted after;
-                // the callback writes only into `names`.
-                unsafe {
-                    let dc = CreateCompatibleDC(None);
-                    EnumFontFamiliesExW(dc, &lf, Some(add_family), LPARAM(&raw mut names as isize), 0);
-                    let _ = DeleteDC(dc);
-                }
-                names.sort_by_key(|n| n.to_lowercase());
-                names.dedup();
-                names
-            })
-            .clone()
-    })
-}
-
 struct FontsLogic {
     /// The font the toolbar shows: the editor's.
     shown: Font,
@@ -207,10 +145,9 @@ impl FontsLogic {
             return Action::None;
         }
         self.shown = font.clone();
-        let hwnd = form.hwnd;
         Action::Later(Box::new(move || {
             crate::ui::editor_do(|ed, _| ed.set_font(font));
-            panel::give_back_focus(hwnd);
+            panel::give_back_focus();
         }))
     }
 
@@ -236,9 +173,9 @@ impl Logic for FontsLogic {
             })),
             (FAMILY, Event::Selected(_) | Event::Commit) => {
                 let typed = form.text(FAMILY);
-                match families().into_iter().find(|f| f.eq_ignore_ascii_case(typed.trim())) {
+                match families().iter().find(|f| f.eq_ignore_ascii_case(typed.trim())) {
                     Some(name) => {
-                        font.family = name;
+                        font.family = name.clone();
                         self.apply(form, font)
                     }
                     None => {
@@ -282,11 +219,11 @@ impl Logic for FontsLogic {
     }
 }
 
-fn open_fonts(main: HWND, font: &Font) {
+fn open_fonts(font: &Font) {
     let tt = |i: i32| Art::Sprite(&art::TEXT_TOOLS, (16 * i, 0, 16, 15));
     let sizes: Vec<String> = SIZES.iter().map(u32::to_string).collect();
     let controls = vec![
-        Control::combo(FAMILY, (4, 4, 160, 21), families(), &font.family, true, Filter::Any, 12),
+        Control::combo(FAMILY, (4, 4, 160, 21), families().to_vec(), &font.family, true, Filter::Any, 12),
         Control::combo(SIZE, (168, 4, 40, 21), sizes, &font.size_pt.to_string(), true, Filter::Digits, 10),
         Control::toggle(BOLD, (214, 3, 23, 22), tt(0), font.bold, "Bold"),
         Control::toggle(ITALIC, (237, 3, 23, 22), tt(1), font.italic, "Italic"),
@@ -295,11 +232,14 @@ fn open_fonts(main: HWND, font: &Font) {
         Control::toggle(SMOOTH, (312, 3, 23, 22), Art::Rows(&SMOOTH_ART), font.antialias, "Smooth"),
     ];
     let spec = Spec::tool("Fonts", 339, 29, false);
-    let pos = place(FONTS, main, 72, 64);
-    panel::open_tool(main, FONTS, spec, controls, Box::new(FontsLogic { shown: font.clone() }), pos);
+    let pos = place(FONTS, 72, 64);
+    panel::open_tool(FONTS, spec, controls, Box::new(FontsLogic { shown: font.clone() }), pos);
 }
 
 fn refresh_fonts(font: &Font) {
+    if panel::peek_tool::<FontsLogic, _>(FONTS, |logic, _| logic.shown == *font) != Some(false) {
+        return;
+    }
     panel::with_tool::<FontsLogic, _>(FONTS, |logic, form| {
         if logic.shown != *font {
             logic.shown = font.clone();
@@ -341,7 +281,6 @@ impl Logic for HistoryLogic {
                     return Action::Later(Box::new(|| refresh_history(true)));
                 }
                 Action::Later(Box::new(move || {
-                    crate::ui::finish_composition();
                     crate::ui::editor_do(|ed, _| ed.go_to(node));
                 }))
             }
@@ -411,14 +350,14 @@ fn history_items<M>(h: &History<M>, tree: bool) -> (Vec<NodeId>, Vec<Item>, Opti
 
 /// Rebuilds the history list if the history moved or grew (or `force`).
 fn refresh_history(force: bool) {
-    if panel::tool(HISTORY).is_none() {
+    if !panel::tool(HISTORY) {
         return;
     }
     let tree = TREE_MODE.get();
     let Some(stamp) = crate::ui::with_editor(|ed, _| (ed.history().current(), ed.history().node_count())) else {
         return;
     };
-    let stale = panel::with_tool::<HistoryLogic, _>(HISTORY, |logic, _| force || logic.built != Some(stamp));
+    let stale = panel::peek_tool::<HistoryLogic, _>(HISTORY, |logic, _| force || logic.built != Some(stamp));
     if stale != Some(true) {
         return;
     }
@@ -434,8 +373,8 @@ fn refresh_history(force: bool) {
 
 /// Edit > History: opens the history window, or refreshes it when it is
 /// open.
-pub fn show_history(main: HWND) {
-    if panel::tool(HISTORY).is_some() {
+pub fn show_history() {
+    if panel::tool(HISTORY) {
         refresh_history(true);
         return;
     }
@@ -446,11 +385,9 @@ pub fn show_history(main: HWND) {
         Control::list(LIST, (10, 40, 270, 290), false),
     ];
     let spec = Spec::tool("Document History", 290, 340, false);
-    let pos = place(HISTORY, main, 300, 60);
+    let pos = place(HISTORY, 300, 60);
     let logic = HistoryLogic { ids: Vec::new(), built: None };
-    if let Some(h) = panel::open_tool(main, HISTORY, spec, controls, Box::new(logic), pos) {
-        panel::with_form(h, |form| form.focus_on(LIST));
-    }
+    panel::open_tool(HISTORY, spec, controls, Box::new(logic), pos);
     refresh_history(true);
 }
 
@@ -533,12 +470,12 @@ impl Logic for ThumbnailLogic {
     }
 }
 
-fn open_thumbnail(main: HWND) {
+fn open_thumbnail() {
     let mut spec = Spec::tool("Thumbnail", 256, 256, true);
     spec.min_size = (52, 36);
-    let pos = place(THUMBNAIL, main, 420, 90);
+    let pos = place(THUMBNAIL, 420, 90);
     let logic = ThumbnailLogic { buf: Vec::new() };
-    panel::open_tool(main, THUMBNAIL, spec, vec![Control::fill(1)], Box::new(logic), pos);
+    panel::open_tool(THUMBNAIL, spec, vec![Control::fill(1)], Box::new(logic), pos);
 }
 
 #[cfg(test)]

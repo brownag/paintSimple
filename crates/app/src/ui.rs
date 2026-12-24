@@ -52,7 +52,7 @@ use crate::sys::{
 };
 use crate::uitext::{self, Fonts};
 use crate::window::{self, Event, Held, MouseButton, SystemPointer};
-use crate::{files, jobs, testing, timing};
+use crate::{files, jobs, panel, testing, timing, toolwin};
 
 /// The smallest the window can be made, in pixels.
 const MIN_SIZE: (i32, i32) = (300, 200);
@@ -398,6 +398,7 @@ impl App {
         self.rects.main = main;
         self.layout = Layout::new(w, h, self.scale, self.menus.bar_h(), &self.parts);
         self.chrome_buf.reserve(w, h);
+        panel::set_tool_area(main);
         self.sync_scrollbars();
         self.damage_all();
     }
@@ -503,6 +504,8 @@ impl App {
                 let colors = theme.view_colors();
                 render_region(&self.editor, &self.view, r, colors, &mut self.screen[first..], size.0 as usize);
             }
+            // The tool windows lie over all of it.
+            panel::copy_tools(d, |part, px, stride, origin| blit(&mut self.screen, size, part, px, stride, origin));
         }
         dirty
     }
@@ -543,6 +546,9 @@ impl App {
         }
         self.refresh_status();
         let view = self.rects.view;
+        if r.redraw_all || r.view_changed || r.dirty.is_some() {
+            toolwin::view_moved();
+        }
         if r.redraw_all || r.view_changed {
             self.damage(view);
         } else if let Some(d) = r.dirty {
@@ -558,6 +564,7 @@ impl App {
     fn view_changed(&mut self) {
         self.damage(self.rects.area);
         self.refresh_status();
+        toolwin::view_moved();
     }
 
     /// Repaints the status bar if what it shows changed.
@@ -814,9 +821,24 @@ impl App {
         }
     }
 
+    /// The pointer went onto a tool window, which takes it from all under it.
+    fn under_tool(&mut self) {
+        self.leave_view();
+        self.hover_button = None;
+        self.hover_alpha = None;
+        if !self.menus.active {
+            self.menu_do(|m, _| {
+                m.leave();
+                Default::default()
+            });
+        }
+    }
+
     /// The pointer is at `at` with nothing held.
     fn hover(&mut self, at: (i32, i32), mods: Mods, time: Duration) {
-        if contains(&self.rects.view, at.0, at.1) {
+        if panel::over_tool(at.0, at.1) {
+            self.under_tool();
+        } else if contains(&self.rects.view, at.0, at.1) {
             self.hover_button = None;
             self.hover_alpha = None;
             self.canvas_move(at, mods, time);
@@ -862,7 +884,7 @@ impl App {
                 }
                 // What is now under the pointer, as Windows told once the
                 // capture was gone.
-                if !over_view || !matches!(hold, Hold::Canvas(_)) {
+                if !over_view || !matches!(hold, Hold::Canvas(_)) || panel::over_tool(at.0, at.1) {
                     self.hover(at, mods, time);
                 }
             }
@@ -1142,8 +1164,11 @@ impl App {
 
     /// The shape the pointer should have, and the scale it is drawn at.
     fn wanted_pointer(&self) -> (Shape, i32) {
+        let tool = (self.hold.is_none() && !self.menus.active).then(panel::tool_pointer).flatten();
         let shape = if files::busy() {
             Shape::Busy
+        } else if let Some(c) = tool {
+            Shape::Tool(c)
         } else if matches!(self.hold, Some(Hold::Pan(..))) || (self.space && self.over_view) {
             Shape::Pan
         } else if self.over_view {
@@ -1158,6 +1183,11 @@ impl App {
     /// pixels, where an input method puts its window.
     fn wanted_text_input(&self) -> Option<Option<RECT>> {
         // Not under the menus, whose keys an input method must not eat.
+        if !self.menus.active
+            && let Some(caret) = panel::tool_caret()
+        {
+            return Some(caret);
+        }
         (self.editor.has_text_box() && !self.menus.active).then(|| {
             self.editor.text_caret().map(|(caret, _)| {
                 let s = self.view.image_rect_on_screen(caret);
@@ -1585,6 +1615,13 @@ fn relayout() {
 
 /// Draws what changed and presents it.
 fn flush() {
+    // Every way to change the editor or View's parts (input, a command, a
+    // file, a timer, a dialog's choice) ends in a flush, before anything is
+    // shown: here the tool windows follow, for all of them.
+    toolwin::sync();
+    let stroking = with_app(|a| matches!(a.hold, Some(Hold::Canvas(_)))) == Some(true);
+    let tools = panel::render_tools(stroking);
+    with_app(|a| tools.into_iter().for_each(|r| a.damage(r)));
     // Maximising need not change the size, but changes the frame.
     let maximized = window::is_maximized();
     if with_app(|a| a.geometry.maximized != maximized) == Some(true) {
@@ -1638,10 +1675,43 @@ fn close() {
 
 /// The mouse and the keyboard, past the frame.
 fn input(e: &Event) {
-    if let Some(c) = with_app(|a| a.input(e)).flatten() {
+    if !tool_input(e)
+        && let Some(c) = with_app(|a| a.input(e)).flatten()
+    {
         run_command(c);
     }
     compress_history();
+}
+
+/// Offers an event to the tool windows, which lie over the program: not while
+/// the menus are active, and no pointer while a press is held on what is under
+/// them. True if one took it.
+fn tool_input(e: &Event) -> bool {
+    match *e {
+        Event::Move { x, y, .. } | Event::Button { x, y, .. } => panel::note_pointer(Some((x, y))),
+        Event::Leave => panel::note_pointer(None),
+        _ => {}
+    }
+    let theirs = with_app(|a| {
+        let pointer = matches!(e, Event::Move { .. } | Event::Button { .. } | Event::Wheel { .. });
+        let release = matches!(e, Event::Button { down: false, button, .. } if a.menu_press == Some(*button));
+        !a.menus.active && !(pointer && a.hold.is_some()) && !release
+    });
+    if theirs != Some(true) || !panel::tool_input(e) {
+        return false;
+    }
+    with_app(|a| match *e {
+        Event::Move { x, y, .. } => {
+            a.pointer_at = Some((x, y));
+            a.under_tool();
+        }
+        Event::Button { .. } => {
+            a.alt_tap = false;
+            a.under_tool();
+        }
+        _ => {}
+    });
+    true
 }
 
 /// Closes the menus and their windows at once, before anything opens a
@@ -1675,6 +1745,7 @@ fn run_timers(now: Instant) {
     if with_app(|a| a.run_timers(now)) == Some(true) {
         files::on_timer();
     }
+    panel::tool_tick(now);
     compress_history();
 }
 
@@ -1741,11 +1812,13 @@ pub(crate) fn run(args: Args, settings: Settings, editor: Editor) -> Result<(), 
             flush();
         }
         let Some((false, until)) = with_app(|a| (a.quit, a.timers.earliest())) else { break };
+        let until = until.into_iter().chain(panel::tool_blink()).min();
         for (window, e) in window::wait(until) {
-            // Nothing opens dialogs yet: the other windows are menus.
+            // Nothing opens dialogs yet: the other windows are menus and
+            // the tool windows' lists.
             if window == window::MAIN {
                 event(e);
-            } else {
+            } else if !panel::tool_popup(window, &e) {
                 popup_event(window, e);
             }
         }
@@ -1970,6 +2043,9 @@ pub(crate) fn run_command(c: Command) {
         Command::ZoomLarge => set_zoom(400),
         Command::ZoomIn => zoom_step(1),
         Command::ZoomOut => zoom_step(-1),
+        Command::History => toolwin::show_history(),
+        Command::TextToolbar => set_parts(Parts { text_toolbar: !parts().text_toolbar, ..parts() }),
+        Command::ShowThumbnail => set_parts(Parts { thumbnail: !parts().thumbnail, ..parts() }),
         Command::ZoomToWindow => {
             with_app(|a| {
                 fit(&mut a.view, &a.scroll);
@@ -2001,13 +2077,10 @@ pub(crate) fn run_command(c: Command) {
         }
         Command::RotateLeft => editor_do(|ed, _| ed.flip_rotate(FlipRotate::Rotate(Turn::Ccw90))),
         Command::RotateRight => editor_do(|ed, _| ed.flip_rotate(FlipRotate::Rotate(Turn::Cw90))),
-        // Not there yet. Milestone 4: dialogs, tool windows, fullscreen and
+        // Not there yet. Milestone 4: dialogs, fullscreen and
         // View Bitmap. Milestone 5: the clipboard, Copy To, Paste From, Get
         // and Save Colors, and the entries in Windows' Explorer.
-        Command::History
-        | Command::TextToolbar
-        | Command::ShowThumbnail
-        | Command::ViewBitmap
+        Command::ViewBitmap
         | Command::Fullscreen
         | Command::ZoomCustom
         | Command::FlipRotate
@@ -2052,7 +2125,7 @@ mod tests {
     use paint_core::{Button, Document, Mods, Pointer};
 
     use super::*;
-    use crate::sys::VK_TAB;
+    use crate::sys::{VK_NEXT, VK_TAB};
 
     /// Magenta with no alpha, which nothing draws: opaque magenta is in the
     /// palette.
@@ -2534,6 +2607,176 @@ mod tests {
         let (_, popups) = a.menu_places();
         let row = popups[level].iter().find(|r| r.label == label).unwrap_or_else(|| panic!("{label}"));
         chrome_at(a, row.rect)
+    }
+
+    // ---- With the tool windows, through the loop's own `input`.
+
+    /// What the loop's flush does of the tool windows, then paints.
+    fn settle() {
+        toolwin::sync();
+        let changed = panel::render_tools(false);
+        with_app(|a| {
+            changed.into_iter().for_each(|r| a.damage(r));
+            a.paint();
+        });
+    }
+
+    fn send(e: Event) {
+        input(&e);
+        settle();
+    }
+
+    fn press((x, y): (i32, i32), down: bool) {
+        let mods = Mods::default();
+        send(Event::Button { button: L, down, clicks: 1, x, y, mods, time: Duration::ZERO });
+    }
+
+    fn drag_to((x, y): (i32, i32)) {
+        let buttons = Held { left: true, ..Default::default() };
+        send(Event::Move { x, y, buttons, mods: Mods::default(), time: Duration::ZERO });
+    }
+
+    fn type_key(vk: VIRTUAL_KEY) {
+        for down in [true, false] {
+            send(Event::Key { vk, down, repeat: false, mods: Mods::default() });
+        }
+    }
+
+    /// Control `id` of the tool window `key`, in window pixels.
+    fn control(key: &str, id: u32) -> RECT {
+        let tool = panel::tool_rect(key).expect("the tool window is open");
+        let r = panel::with_tool_form(key, |f| f.rect(f.index(id).unwrap())).unwrap();
+        offset(r, tool.left, tool.top)
+    }
+
+    const CTRL: Mods = Mods { ctrl: true, alt: false, shift: false };
+
+    fn pixel(a: &App, (x, y): (i32, i32)) -> u32 {
+        a.screen[(y * a.size.0 + x) as usize]
+    }
+
+    #[test]
+    fn a_press_on_a_tool_window_draws_nothing_and_a_stroke_passes_over_it() {
+        // At 800% the picture covers the view, and the thumbnail lies over it.
+        let mut a = shown(800);
+        a.parts.thumbnail = true;
+        put(a);
+        settle();
+        let r = panel::tool_rect("thumbnail").unwrap();
+        let inside = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        press(inside, true);
+        drag_to((inside.0 + 9, inside.1 + 9));
+        press((inside.0 + 9, inside.1 + 9), false);
+        with_app(|a| assert_eq!((ink(a), a.hold), (Vec::new(), None)));
+
+        // From left of the window, across it: the canvas keeps the stroke.
+        // The window's frame, in its face colour, over the white picture.
+        let border = (r.left + 3, inside.1);
+        press((r.left - 20, inside.1), true);
+        drag_to(inside);
+        with_app(|a| {
+            let p = a.pointer(inside, Mods::default(), Duration::ZERO);
+            assert_eq!(a.editor.doc().get(p.x, p.y), Some(0xFF00_0000), "the stroke goes on under the window");
+            assert_eq!(a.wanted_pointer().0, Shape::Tool(a.editor.cursor()));
+        });
+        // The damage under the window is painted, and the window over it.
+        assert_eq!(
+            with_app(|a| pixel(a, border)),
+            with_app(|a| {
+                a.damage_all();
+                a.paint();
+                pixel(a, border)
+            })
+        );
+        let face = with_app(|a| a.theme.theme().face);
+        assert_eq!(with_app(|a| pixel(a, border)), face);
+        press(inside, false);
+        // Once the button is up the canvas's pointer and position are gone.
+        with_app(|a| {
+            assert_eq!((a.over_view, a.cursor, a.wanted_pointer().0), (false, None, Shape::Tool(Cursor::Arrow)))
+        });
+    }
+
+    /// A text box on the canvas and the Fonts toolbar over it.
+    fn typing() {
+        let mut a = shown(100);
+        let _ = a.editor.select_tool(ToolId::Text);
+        let (from, to) = (at(&a, 5, 5), at(&a, 90, 70));
+        put(a);
+        press(from, true);
+        drag_to(to);
+        press(to, false);
+        assert!(panel::tool("fonts"));
+    }
+
+    /// The picture after the text box is put down.
+    fn put_down() -> Vec<(i32, i32)> {
+        with_app(|a| {
+            let _ = a.editor.commit_pending();
+            ink(a)
+        })
+        .unwrap()
+    }
+
+    const SIZE_FIELD: u32 = 2;
+
+    fn press_size_field() {
+        let r = control("fonts", SIZE_FIELD);
+        let at = (r.left + 6, (r.top + r.bottom) / 2);
+        press(at, true);
+        press(at, false);
+    }
+
+    #[test]
+    fn typing_in_the_size_box_does_not_reach_the_text_box() {
+        typing();
+        press_size_field();
+        send(Event::Text("7".to_string()));
+        assert_eq!(panel::with_tool_form("fonts", |f| f.text(SIZE_FIELD).contains('7')), Some(true));
+        assert_eq!(put_down(), Vec::new());
+
+        typing();
+        press_size_field();
+        type_key(VK_ESCAPE);
+        assert!(panel::tool_caret().is_none(), "Esc gives the keyboard back");
+        assert!(panel::tool("fonts"), "and leaves the text box open");
+        send(Event::Text("x".to_string()));
+        assert!(!put_down().is_empty());
+    }
+
+    #[test]
+    fn the_font_chosen_in_the_toolbar_is_the_editor_s() {
+        typing();
+        let r = control("fonts", 3);
+        let bold = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        press(bold, true);
+        press(bold, false);
+        press_size_field();
+        // The field's text is replaced: it is selected whole.
+        send(Event::Key { vk: VIRTUAL_KEY(u16::from(b'A')), down: true, repeat: false, mods: CTRL });
+        send(Event::Text("24".to_string()));
+        type_key(VK_RETURN);
+        let font = with_app(|a| a.editor.font().clone()).unwrap();
+        assert_eq!((font.bold, font.size_pt), (true, 24));
+        assert!(panel::tool_caret().is_none(), "Enter gives the keyboard back");
+    }
+
+    #[test]
+    fn the_menus_and_the_program_s_shortcuts_go_on_with_a_field_focused() {
+        typing();
+        press_size_field();
+        let chord = |vk, mods| send(Event::Key { vk, down: true, repeat: false, mods });
+        // Ctrl+Z is the field's own: the text box stays.
+        chord(VIRTUAL_KEY(u16::from(b'Z')), CTRL);
+        assert!(panel::tool("fonts") && panel::tool_caret().is_some());
+        // Ctrl+PageDown, which the field has no use for, zooms to 400%.
+        chord(VK_NEXT, CTRL);
+        assert_eq!(with_app(|a| a.view.zoom_pct), Some(400));
+        type_key(VK_F10);
+        assert_eq!(with_app(|a| a.menus.active), Some(true));
+        type_key(VK_F10);
+        type_key(VK_MENU);
+        assert_eq!(with_app(|a| a.menus.active), Some(true));
     }
 
     const ALT: Mods = Mods { alt: true, ctrl: false, shift: false };

@@ -20,7 +20,7 @@ use crate::session::{self, Backend, Program, Session};
 
 /// Classic light, the bundled font (the program's HOME is empty, so no other
 /// could be the same in both) and the colour box across the foot.
-const SETTINGS: &str = "theme=classic-light\nfont=Liberation Sans\ncolor-box-in-tool-box=0\n";
+const SETTINGS: &str = "theme=classic-light\nfont=Liberation Sans\ncolor-box-in-tool-box=0\ntext-toolbar=0\n";
 /// `shared.rs`'s classic light.
 const COLORS: ViewColors = ViewColors { workspace: 0xFF80_8080, canvas_handles: 0xFF00_0080 };
 const WHITE: u32 = 0xFFFF_FFFF;

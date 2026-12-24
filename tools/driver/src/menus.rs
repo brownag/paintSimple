@@ -68,10 +68,7 @@ const COMMANDS: &[&str] = &[
 /// the menus and changes nothing. Take each out of here as it arrives, and give
 /// it a check of its own in [`Run::command`].
 const NOT_THERE: &[&str] = &[
-    "&Edit>&History",
-    "&View>T&ext Toolbar",
     "&View>&Zoom>C&ustom...",
-    "&View>&Zoom>Show T&humbnail",
     "&View>Fullscreen &Image",
     "&View>&Fullscreen Paint",
     "&Image>&Flip/Rotate...",
@@ -94,11 +91,10 @@ const GREYED: &[&str] = &[
 
 /// The order the commands are chosen in, each finding what the ones before
 /// left: a stroke to undo, a selection to clear, 400% for the grid. A toggle
-/// comes twice, and Exit last.
+/// comes twice; History, whose window stays over the canvas, and Exit last.
 const ORDER: &[&str] = &[
     "&Edit>&Undo",
     "&Edit>&Repeat",
-    "&Edit>&History",
     "&Edit>Cu&t",
     "&Edit>&Copy",
     "&Edit>&Paste",
@@ -126,6 +122,7 @@ const ORDER: &[&str] = &[
     "&View>&Status Bar",
     "&View>&Status Bar",
     "&View>T&ext Toolbar",
+    "&View>T&ext Toolbar",
     "&View>&Zoom>Show &Grid",
     "&View>&Zoom>&Large Size",
     "&View>&Zoom>Show &Grid",
@@ -135,6 +132,7 @@ const ORDER: &[&str] = &[
     "&View>&Zoom>Zoom To &Window",
     "&View>&Zoom>&Normal Size",
     "&View>&Zoom>C&ustom...",
+    "&View>&Zoom>Show T&humbnail",
     "&View>&Zoom>Show T&humbnail",
     "&View>Fullscreen &Image",
     "&View>&Fullscreen Paint",
@@ -151,6 +149,7 @@ const ORDER: &[&str] = &[
     "&File>&Save",
     "&File>&New",
     "&File>&Open...",
+    "&Edit>&History",
     "&File>E&xit",
 ];
 
@@ -615,6 +614,11 @@ impl Run<'_> {
                 self.view_becomes(&format!("{path}: the selection shows"), &before, false)?;
                 marks.selected = true;
             }
+            "History" => {
+                let before = self.view()?;
+                self.run_item(path, how)?;
+                self.view_becomes(&format!("{path}: its window shows over the canvas"), &before, false)?;
+            }
             "Invert Colors" => {
                 // Chosen twice, so that the strokes after it show: white turns
                 // black and black turns white.
@@ -629,7 +633,7 @@ impl Run<'_> {
                 self.run_item(path, how)?;
                 self.view_becomes(&format!("{path}: the canvas is blank"), &marks.blank, true)?;
             }
-            "Draw Opaque" | "Blend Transparency" | "Blank Image in Theme Color" => {
+            "Draw Opaque" | "Blend Transparency" | "Blank Image in Theme Color" | "Text Toolbar" | "Show Thumbnail" => {
                 let before = self.peek(path)?.checked;
                 self.run_item(path, how)?;
                 let after = self.peek(path)?.checked;

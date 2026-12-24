@@ -28,7 +28,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use paint_core::Rect;
+use paint_core::editor::Cursor;
+use paint_core::{Mods, Rect};
 
 use crate::art::Sprite;
 use crate::commands::mnemonic;
@@ -40,8 +41,8 @@ use crate::shared::Theme;
 use crate::sys::{
     DT_END_ELLIPSIS, DT_LEFT, DT_NOCLIP, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, RECT, VIRTUAL_KEY, VK_BACK,
-    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F4, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
-    VK_SPACE, VK_TAB, VK_UP,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F4, VK_F10, VK_F11, VK_HOME, VK_INSERT, VK_LEFT, VK_MENU, VK_NEXT,
+    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 use crate::testing;
 use crate::widgets::{Filter, ScrollBar, ScrollPart, TextField};
@@ -50,6 +51,9 @@ use crate::window::{self, MouseButton, Pointer, SystemPointer};
 pub const IDOK: u32 = 1;
 pub const IDCANCEL: u32 = 2;
 
+/// A tool window whose picture takes longer than this is not drawn again while
+/// a stroke goes on: the pointer comes first. It catches up on the release.
+const SLOW_PICTURE: Duration = Duration::from_millis(2);
 /// A scroll bar's width and its arrow buttons' height, at 100%.
 const SCROLL_W: i32 = 16;
 /// A combo box's drop-down button's width, at 100%.
@@ -987,6 +991,12 @@ impl Panel {
             return;
         }
         self.fire(IDCANCEL, Event::Click);
+    }
+
+    /// The sizing border of a sizable tool window at `(x, y)`.
+    fn border_at(&self, x: i32, y: i32) -> Option<u32> {
+        let (s, (w, h)) = (self.s(), self.size);
+        (self.spec.style == Style::ToolSizable).then(|| sizing_hit(x, y, w, h, 4 * s, 19 * s)).flatten()
     }
 
     fn hit_control(&self, x: i32, y: i32) -> Option<usize> {
@@ -2058,7 +2068,10 @@ pub struct OpenList {
 
 /// The list open in panel `id`, if any.
 pub fn open_list(id: window::Id) -> Option<OpenList> {
-    let cell = lookup(id)?;
+    list_of(&lookup(id)?)
+}
+
+fn list_of(cell: &Shared) -> Option<OpenList> {
     let p = cell.try_borrow().ok()?;
     let d = p.drop.as_ref()?;
     let Kind::Combo { items, .. } = &p.form.controls[d.ctl].kind else { return None };
@@ -2109,6 +2122,7 @@ fn run_ops(host: Option<window::Id>, cell: &Shared) {
                 Op::Close => {
                     close_drop(cell);
                     cell.borrow_mut().done = true;
+                    remove_tool(cell);
                 }
                 Op::Later(f) => {
                     let opened = OPENED.get();
@@ -2121,8 +2135,10 @@ fn run_ops(host: Option<window::Id>, cell: &Shared) {
                         p.restart_caret();
                     }
                 }
-                // Only tool windows ask, which are still to come.
-                Op::ReturnFocus => {}
+                // Only tool windows ask.
+                Op::ReturnFocus => give_back_focus(),
+                // A tool window's size is the pointer's to change, not its logic's.
+                Op::Resize if origin(cell).is_some() => cell.borrow_mut().form.resize = None,
                 Op::Resize => {
                     let size = {
                         let mut p = cell.borrow_mut();
@@ -2184,7 +2200,8 @@ fn open_drop(host: Option<window::Id>, cell: &Shared, i: usize) {
         (r, rect)
     };
     let Some(host) = host else { return };
-    match window::open_popup(host, rect) {
+    let (x, y) = origin(cell).unwrap_or_default();
+    match window::open_popup(host, offset(rect, x, y)) {
         Ok(id) => {
             if let Some(d) = &mut cell.borrow_mut().drop {
                 d.window = Some(id);
@@ -2205,18 +2222,21 @@ fn open_drop(host: Option<window::Id>, cell: &Shared, i: usize) {
 /// lack of room below shows.
 fn settle_drop(host: window::Id, cell: &Shared, r: RECT) {
     let Some((id, rect)) = cell.borrow().drop.as_ref().and_then(|d| Some((d.window?, d.rect))) else { return };
-    let mut got = window::rect_of(id);
+    // A tool window's panel is not at its host's corner.
+    let (x, y) = origin(cell).unwrap_or_default();
+    let place = |id| offset(window::rect_of(id), -x, -y);
+    let mut got = place(id);
     let mut now = id;
     // Some pixels of rounding to whole points are no move.
     if rect.top >= r.bottom && got.top < r.bottom - height(&r) / 2 {
         window::close_window(id);
         let above = rc(r.left, r.top - height(&rect), r.right, r.top);
-        let Ok(again) = window::open_popup(host, above) else {
+        let Ok(again) = window::open_popup(host, offset(above, x, y)) else {
             cell.borrow_mut().drop = None;
             return;
         };
         now = again;
-        got = window::rect_of(again);
+        got = place(again);
     }
     if let Some(d) = &mut cell.borrow_mut().drop {
         (d.window, d.rect) = (Some(now), got);
@@ -2388,6 +2408,629 @@ fn run(id: window::Id, cell: &Shared) {
             settle_drop(id, cell, r);
         }
     }
+}
+
+// ---- Tool windows.
+//
+// They are panels inside the main window: each has a picture of its own, which
+// the window copies over what lies under it. Places are in main-window pixels.
+// The list is never borrowed while a panel's logic runs, which may ask for it.
+
+struct Tool {
+    key: &'static str,
+    cell: Shared,
+    rect: RECT,
+    picture: Surface,
+    /// The picture no longer shows the panel.
+    stale: bool,
+    /// How long the picture last took to draw.
+    cost: Duration,
+}
+
+/// What a press on a tool window took hold of.
+#[derive(Clone, Copy)]
+enum Grip {
+    /// A control or the close button.
+    Inside,
+    /// The caption, this far from the window's corner.
+    Caption(i32, i32),
+    /// A sizing border: which, the rectangle then, and where the pointer was.
+    Border(u32, RECT, (i32, i32)),
+}
+
+#[derive(Default)]
+struct Tools {
+    /// The open tool windows, the frontmost last.
+    open: Vec<Tool>,
+    /// Where they may be: the frame's client area.
+    area: RECT,
+    /// What closed, moved or raised windows leave to be drawn again.
+    uncovered: Vec<RECT>,
+    /// The window whose text field has the keyboard.
+    keyboard: Option<&'static str>,
+    grip: Option<(&'static str, Grip)>,
+    pointer: Option<(i32, i32)>,
+    /// The theme the pictures are drawn in.
+    theme: Option<&'static Theme>,
+}
+
+impl Tools {
+    fn find(&mut self, key: &str) -> Option<&mut Tool> {
+        self.open.iter_mut().find(|t| t.key == key)
+    }
+
+    fn cell(&self, key: &str) -> Option<Shared> {
+        self.open.iter().find(|t| t.key == key).map(|t| t.cell.clone())
+    }
+
+    /// The frontmost window at `(x, y)`.
+    fn at(&self, x: i32, y: i32) -> Option<&Tool> {
+        self.open.iter().rev().find(|t| contains(&t.rect, x, y))
+    }
+}
+
+thread_local! {
+    static TOOLS: RefCell<Tools> = RefCell::new(Tools::default());
+}
+
+fn tools<R>(f: impl FnOnce(&mut Tools) -> R) -> R {
+    TOOLS.with(|t| f(&mut t.borrow_mut()))
+}
+
+/// The corner of the tool window that shows `cell`; `None` for a dialog.
+fn origin(cell: &Shared) -> Option<(i32, i32)> {
+    tools(|t| t.open.iter().find(|e| Rc::ptr_eq(&e.cell, cell)).map(|e| (e.rect.left, e.rect.top)))
+}
+
+/// The tool window `key` is to be drawn again: what it shows has changed.
+pub fn redraw_tool(key: &str) {
+    tools(|t| {
+        if let Some(tool) = t.find(key) {
+            tool.stale = true;
+        }
+    });
+}
+
+/// A `w` x `h` window at `(x, y)`, brought within the area, so that its caption
+/// stays within reach.
+fn reach(x: i32, y: i32, w: i32, h: i32, area: RECT) -> RECT {
+    let (x, y) = if area == RECT::default() { (x, y) } else { fit(x, y, w, h, area) };
+    rc(x, y, x + w, y + h)
+}
+
+/// Opens the tool window named `key` with its corner at `pos`, without the
+/// keyboard. One that is open already stays as it is.
+pub fn open_tool(key: &'static str, spec: Spec, controls: Vec<Control>, logic: Box<dyn Logic>, pos: (i32, i32)) {
+    if tool(key) {
+        return;
+    }
+    let mut panel = Panel::new(spec, controls, None, logic, dpi());
+    (panel.form.focus, panel.has_focus, panel.form.hwnd) = (None, false, window::MAIN);
+    let (w, h) = panel.size;
+    let cell = Rc::new(RefCell::new(panel));
+    tools(|t| {
+        let rect = reach(pos.0, pos.1, w, h, t.area);
+        t.open.push(Tool { key, cell, rect, picture: Surface::new(), stale: true, cost: Duration::ZERO });
+    });
+}
+
+/// Whether the tool window named `key` is open.
+pub fn tool(key: &str) -> bool {
+    tools(|t| t.open.iter().any(|e| e.key == key))
+}
+
+/// The open tool windows, the frontmost first.
+pub fn tool_windows() -> Vec<&'static str> {
+    tools(|t| t.open.iter().rev().map(|e| e.key).collect())
+}
+
+/// Where the tool window named `key` is, in main-window pixels.
+pub fn tool_rect(key: &str) -> Option<RECT> {
+    tools(|t| t.open.iter().find(|e| e.key == key).map(|e| e.rect))
+}
+
+/// The list open in the tool window `key`, as [`open_list`] gives a dialog's.
+pub fn tool_list(key: &str) -> Option<OpenList> {
+    list_of(&tools(|t| t.cell(key))?)
+}
+
+/// Closes the tool window named `key`; its logic hears nothing.
+pub fn close_tool(key: &str) {
+    if let Some(cell) = tools(|t| t.cell(key)) {
+        close_drop(&cell);
+        remove_tool(&cell);
+    }
+}
+
+fn remove_tool(cell: &Shared) {
+    tools(|t| {
+        let Some(i) = t.open.iter().position(|e| Rc::ptr_eq(&e.cell, cell)) else { return };
+        let gone = t.open.remove(i);
+        t.uncovered.push(gone.rect);
+        if t.keyboard == Some(gone.key) {
+            t.keyboard = None;
+        }
+        if t.grip.is_some_and(|g| g.0 == gone.key) {
+            t.grip = None;
+        }
+    });
+}
+
+/// Runs `f` on an open tool window's logic and controls, with nothing to be
+/// drawn again: for looking. `None` if it is not open, or busy.
+pub fn peek_tool<L: Logic, R>(key: &str, f: impl FnOnce(&mut L, &mut Form) -> R) -> Option<R> {
+    let cell = tools(|t| t.cell(key))?;
+    let p = &mut *cell.try_borrow_mut().ok()?;
+    let logic = downcast::<L>(&mut p.logic)?;
+    Some(f(logic, &mut p.form))
+}
+
+/// [`peek_tool`], then repaints it.
+pub fn with_tool<L: Logic, R>(key: &str, f: impl FnOnce(&mut L, &mut Form) -> R) -> Option<R> {
+    let r = peek_tool(key, f)?;
+    let cell = tools(|t| t.cell(key))?;
+    run_ops(Some(window::MAIN), &cell);
+    redraw_tool(key);
+    Some(r)
+}
+
+/// Runs `f` on the controls of the tool window `key`, as [`with_form`] does
+/// for a dialog.
+pub fn with_tool_form<R>(key: &str, f: impl FnOnce(&mut Form) -> R) -> Option<R> {
+    let cell = tools(|t| t.cell(key))?;
+    let r = f(&mut cell.try_borrow_mut().ok()?.form);
+    run_ops(Some(window::MAIN), &cell);
+    redraw_tool(key);
+    Some(r)
+}
+
+/// Takes the keyboard back from the tool window that has it: keys go to the
+/// picture again.
+pub fn give_back_focus() {
+    let Some((key, Some(cell))) = tools(|t| t.keyboard.take().map(|k| (k, t.cell(k)))) else { return };
+    {
+        let p = &mut *cell.borrow_mut();
+        (p.has_focus, p.form.focus, p.key_press, p.alt) = (false, None, None, false);
+    }
+    close_drop(&cell);
+    redraw_tool(key);
+}
+
+/// The windows stay within `area`, the frame's client area, at the system's
+/// scale as it is now.
+pub fn set_tool_area(area: RECT) {
+    let dpi = dpi();
+    for (key, cell, was) in tools(|t| {
+        t.area = area;
+        t.open.iter().map(|e| (e.key, e.cell.clone(), e.rect)).collect::<Vec<_>>()
+    }) {
+        let (w, h) = {
+            let mut p = cell.borrow_mut();
+            if p.s() != scale_for(dpi) {
+                drop(p);
+                close_drop(&cell);
+                p = cell.borrow_mut();
+                p.set_scale(dpi);
+                let p = &mut *p;
+                p.logic.resized(&mut p.form);
+            }
+            p.size
+        };
+        move_tool(key, was, reach(was.left, was.top, w, h, area));
+    }
+}
+
+fn move_tool(key: &str, was: RECT, to: RECT) {
+    if was == to {
+        return;
+    }
+    tools(|t| {
+        t.uncovered.extend([was, to]);
+        if let Some(tool) = t.find(key) {
+            tool.stale |= (width(&was), height(&was)) != (width(&to), height(&to));
+            tool.rect = to;
+        }
+    });
+}
+
+/// Draws again the pictures that are stale, and returns the parts of the window
+/// that changed. Called with the app state free: the thumbnail reads it.
+/// `stroking`: a stroke goes on.
+pub fn render_tools(stroking: bool) -> Vec<RECT> {
+    if tools(|t| t.open.is_empty() && t.uncovered.is_empty()) {
+        return Vec::new();
+    }
+    let theme = theme();
+    let (stale, mut changed) = tools(|t| {
+        let all = !t.theme.replace(theme).is_some_and(|was| std::ptr::eq(was, theme));
+        let stale: Vec<_> = t
+            .open
+            .iter_mut()
+            .filter_map(|e| {
+                let stale = std::mem::take(&mut e.stale) || all;
+                if stroking && e.cost > SLOW_PICTURE {
+                    e.stale = stale;
+                    return None;
+                }
+                stale.then(|| (e.key, e.cell.clone(), e.rect, std::mem::take(&mut e.picture)))
+            })
+            .collect();
+        (stale, std::mem::take(&mut t.uncovered))
+    });
+    for (key, cell, rect, mut picture) in stale {
+        let started = Instant::now();
+        {
+            let p = &mut *cell.borrow_mut();
+            picture.reserve(p.size.0, p.size.1);
+            p.paint(&mut picture.painter(p.s(), theme));
+        }
+        // Where the list's popup has ended up may be told only later.
+        let listed = {
+            let p = cell.borrow();
+            p.drop.as_ref().map(|d| p.form.rect(d.ctl))
+        };
+        if let Some(r) = listed {
+            settle_drop(window::MAIN, &cell, r);
+        }
+        paint_list_window(&cell);
+        changed.push(rect);
+        tools(|t| {
+            if let Some(tool) = t.find(key) {
+                (tool.picture, tool.cost) = (picture, started.elapsed());
+            }
+        });
+    }
+    changed
+}
+
+/// Hands `copy` each window's part within `r`, the back one first: the part,
+/// the picture, the width of its rows and where its first pixel lies.
+pub fn copy_tools(r: RECT, mut copy: impl FnMut(RECT, &[u32], i32, (i32, i32))) {
+    tools(|t| {
+        for e in &t.open {
+            let part = rc(
+                r.left.max(e.rect.left),
+                r.top.max(e.rect.top),
+                r.right.min(e.rect.right),
+                r.bottom.min(e.rect.bottom),
+            );
+            let (px, stride) = e.picture.pixels();
+            let drawn = stride >= width(&e.rect) && px.len() >= (stride * height(&e.rect)) as usize;
+            if part.left < part.right && part.top < part.bottom && drawn {
+                copy(part, px, stride, (e.rect.left, e.rect.top));
+            }
+        }
+    });
+}
+
+/// Where the pointer was last seen in the main window; `None` once it left.
+pub fn note_pointer(at: Option<(i32, i32)>) {
+    tools(|t| t.pointer = at);
+}
+
+/// Whether a tool window covers `(x, y)`.
+pub fn over_tool(x: i32, y: i32) -> bool {
+    tools(|t| t.at(x, y).is_some())
+}
+
+/// The pointer's shape where a tool window has it; `None` elsewhere.
+pub fn tool_pointer() -> Option<Cursor> {
+    let (grip, at, hit) = tools(|t| {
+        let hit = t.pointer.and_then(|(x, y)| t.at(x, y)).map(|e| (e.cell.clone(), e.rect));
+        (t.grip.map(|g| g.1), t.pointer, hit)
+    });
+    let border = |ht| match ht {
+        HTTOP | HTBOTTOM => Cursor::SizeNS,
+        HTLEFT | HTRIGHT => Cursor::SizeWE,
+        HTTOPLEFT | HTBOTTOMRIGHT => Cursor::SizeNWSE,
+        _ => Cursor::SizeNESW,
+    };
+    if let Some(Grip::Border(ht, ..)) = grip {
+        return Some(border(ht));
+    }
+    let ((cell, r), (x, y)) = (hit?, at?);
+    let p = cell.try_borrow().ok()?;
+    if let Some(ht) = p.border_at(x - r.left, y - r.top) {
+        return Some(border(ht));
+    }
+    let text = shape(&p, x - r.left, y - r.top) == SystemPointer::IBeam;
+    Some(if text { Cursor::IBeam } else { Cursor::Arrow })
+}
+
+/// The caret of the tool window with the keyboard, in main-window pixels:
+/// `Some` while one has it.
+pub fn tool_caret() -> Option<Option<RECT>> {
+    let (cell, r) = tools(|t| {
+        let key = t.keyboard?;
+        t.find(key).map(|e| (e.cell.clone(), e.rect))
+    })?;
+    let p = cell.try_borrow().ok()?;
+    let caret = p.form.focus.and_then(|i| p.form.field_caret(i));
+    Some(caret.map(|(c, _)| offset(rc(c.x, c.y, c.x + c.w, c.y + c.h), r.left, r.top)))
+}
+
+/// When the caret of the tool window with the keyboard next turns.
+pub fn tool_blink() -> Option<Instant> {
+    let cell = tools(|t| t.keyboard.and_then(|k| t.cell(k)))?;
+    let p = cell.try_borrow().ok()?;
+    (p.has_focus && p.active).then_some(p.blink)
+}
+
+pub fn tool_tick(now: Instant) {
+    let Some((key, Some(cell))) = tools(|t| t.keyboard.map(|k| (k, t.cell(k)))) else { return };
+    let turned = {
+        let mut p = cell.borrow_mut();
+        let was = p.caret_on;
+        if p.active {
+            p.tick(now);
+        }
+        was != p.caret_on
+    };
+    if turned {
+        redraw_tool(key);
+    }
+}
+
+/// `e`, a pointer event of the main window, as the window at `r` takes it.
+fn local(e: &window::Event, r: RECT) -> window::Event {
+    let mut e = e.clone();
+    if let window::Event::Move { x, y, .. } | window::Event::Button { x, y, .. } | window::Event::Wheel { x, y, .. } =
+        &mut e
+    {
+        (*x, *y) = (*x - r.left, *y - r.top);
+    }
+    e
+}
+
+/// Gives the panel of window `key` an event, and carries out what it asks.
+fn deliver(key: &str, cell: &Shared, e: &window::Event) {
+    cell.borrow_mut().event(e);
+    run_ops(Some(window::MAIN), cell);
+    redraw_tool(key);
+}
+
+/// The window whose drop-down list is open.
+fn listing() -> Option<(&'static str, Shared, RECT)> {
+    tools(|t| {
+        let e = t.open.iter().find(|e| e.cell.try_borrow().is_ok_and(|p| p.drop.is_some()))?;
+        Some((e.key, e.cell.clone(), e.rect))
+    })
+}
+
+/// An event of the main window, offered to the tool windows before the rest of
+/// the program; true if it was theirs.
+pub fn tool_input(e: &window::Event) -> bool {
+    if tools(|t| t.open.is_empty()) {
+        return false;
+    }
+    match *e {
+        window::Event::Button { button, down, x, y, .. } => {
+            if let Some((key, cell, r)) = listing() {
+                deliver(key, &cell, &local(e, r));
+                return true;
+            }
+            let grip = tools(|t| t.grip);
+            if down {
+                // A second button does nothing to what the first holds.
+                grip.is_some() || press(e, button, x, y)
+            } else if let Some((key, grip)) = grip {
+                if button == MouseButton::Left {
+                    tools(|t| t.grip = None);
+                    if let (Grip::Inside, Some((cell, r))) =
+                        (grip, tools(|t| t.find(key).map(|e| (e.cell.clone(), e.rect))))
+                    {
+                        deliver(key, &cell, &local(e, r));
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        }
+        window::Event::Move { x, y, buttons, .. } => {
+            if let Some((key, cell, r)) = listing() {
+                deliver(key, &cell, &local(e, r));
+                return true;
+            }
+            // Without the button the release went elsewhere.
+            if !buttons.left {
+                if let Some((key, Grip::Inside)) = tools(|t| t.grip.take())
+                    && let Some(cell) = tools(|t| t.cell(key))
+                {
+                    cell.borrow_mut().press = None;
+                    redraw_tool(key);
+                }
+                return over_tool(x, y);
+            }
+            let Some((key, grip)) = tools(|t| t.grip) else { return over_tool(x, y) };
+            drag(key, grip, e, x, y);
+            true
+        }
+        window::Event::Wheel { x, y, .. } => {
+            let at = listing().or_else(|| tools(|t| t.at(x, y).map(|e| (e.key, e.cell.clone(), e.rect))));
+            let Some((key, cell, r)) = at else { return false };
+            deliver(key, &cell, &local(e, r));
+            true
+        }
+        window::Event::Key { vk, down, mods, .. } => key_input(vk, down, mods),
+        window::Event::Text(_) => {
+            let Some((key, Some(cell))) = tools(|t| t.keyboard.map(|k| (k, t.cell(k)))) else { return false };
+            deliver(key, &cell, e);
+            true
+        }
+        window::Event::Focus(on) => {
+            tool_focus(on);
+            false
+        }
+        _ => false,
+    }
+}
+
+/// A press: on a tool window it raises it and takes hold; off them all, the
+/// keyboard goes back.
+fn press(e: &window::Event, button: MouseButton, x: i32, y: i32) -> bool {
+    let Some((key, cell, r)) = tools(|t| t.at(x, y).map(|e| (e.key, e.cell.clone(), e.rect))) else {
+        give_back_focus();
+        return false;
+    };
+    tools(|t| {
+        if let Some(i) = t.open.iter().position(|e| e.key == key)
+            && i + 1 != t.open.len()
+        {
+            let raised = t.open.remove(i);
+            t.uncovered.push(raised.rect);
+            t.open.push(raised);
+        }
+    });
+    if tools(|t| t.keyboard.is_some_and(|k| k != key)) {
+        give_back_focus();
+    }
+    if button != MouseButton::Left {
+        return true;
+    }
+    let (x, y) = (x - r.left, y - r.top);
+    let (grip, field) = {
+        let p = cell.borrow();
+        let grip = if let Some(ht) = p.border_at(x, y) {
+            Grip::Border(ht, r, (x + r.left, y + r.top))
+        } else if contains(&p.caption_rect(), x, y) && !(p.spec.can_close && contains(&p.close_rect(), x, y)) {
+            Grip::Caption(x, y)
+        } else {
+            Grip::Inside
+        };
+        (grip, shape(&p, x, y) == SystemPointer::IBeam)
+    };
+    tools(|t| t.grip = Some((key, grip)));
+    if field {
+        tools(|t| t.keyboard = Some(key));
+        let mut p = cell.borrow_mut();
+        p.has_focus = true;
+        p.restart_caret();
+    } else if tools(|t| t.keyboard == Some(key)) {
+        give_back_focus();
+    }
+    if matches!(grip, Grip::Inside) {
+        deliver(key, &cell, &local(e, r));
+    }
+    true
+}
+
+/// The pointer moves with `grip` held.
+fn drag(key: &'static str, grip: Grip, e: &window::Event, x: i32, y: i32) {
+    let Some((cell, was, area)) = tools(|t| {
+        let area = t.area;
+        t.find(key).map(|e| (e.cell.clone(), e.rect, area))
+    }) else {
+        return;
+    };
+    match grip {
+        Grip::Inside => deliver(key, &cell, &local(e, was)),
+        Grip::Caption(dx, dy) => move_tool(key, was, reach(x - dx, y - dy, width(&was), height(&was), area)),
+        Grip::Border(ht, from, at) => {
+            let to = {
+                let p = &mut *cell.borrow_mut();
+                let s = p.s();
+                let min = Panel::window_size(p.spec.style, p.spec.min_size, s);
+                let to = sized(from, ht, (x - at.0, y - at.1), min, area);
+                p.size = (width(&to), height(&to));
+                // Kept for a change of scale.
+                let frame = Panel::window_size(p.spec.style, (0, 0), s);
+                p.spec.size = ((p.size.0 - frame.0) / s, (p.size.1 - frame.1) / s);
+                p.layout();
+                p.logic.resized(&mut p.form);
+                to
+            };
+            move_tool(key, was, to);
+        }
+    }
+}
+
+/// `from` with the border `ht` moved by `d`: no smaller than `min`, and no
+/// further than the area.
+fn sized(from: RECT, ht: u32, d: (i32, i32), min: (i32, i32), area: RECT) -> RECT {
+    let mut r = from;
+    if matches!(ht, HTLEFT | HTTOPLEFT | HTBOTTOMLEFT) {
+        r.left = (from.left + d.0).max(area.left).min(from.right - min.0);
+    }
+    if matches!(ht, HTRIGHT | HTTOPRIGHT | HTBOTTOMRIGHT) {
+        r.right = (from.right + d.0).min(area.right).max(from.left + min.0);
+    }
+    if matches!(ht, HTTOP | HTTOPLEFT | HTTOPRIGHT) {
+        r.top = (from.top + d.1).max(area.top).min(from.bottom - min.1);
+    }
+    if matches!(ht, HTBOTTOM | HTBOTTOMLEFT | HTBOTTOMRIGHT) {
+        r.bottom = (from.bottom + d.1).min(area.bottom).max(from.top + min.1);
+    }
+    r
+}
+
+/// A key while a tool window has the keyboard. The menus' keys and the chords
+/// its field has no use for stay the program's.
+fn key_input(vk: VIRTUAL_KEY, down: bool, mods: Mods) -> bool {
+    let Some((key, Some(cell))) = tools(|t| t.keyboard.map(|k| (k, t.cell(k)))) else { return false };
+    let listed = cell.borrow().drop.is_some();
+    if !listed && (vk == VK_MENU || vk == VK_F10) {
+        return false;
+    }
+    let chord = mods.ctrl || mods.alt;
+    if !down {
+        cell.borrow_mut().key_up(vk);
+        run_ops(Some(window::MAIN), &cell);
+        redraw_tool(key);
+        return !chord;
+    }
+    let taken = {
+        let mut p = cell.borrow_mut();
+        p.alt = mods.alt;
+        p.key(vk, mods.alt, mods.ctrl, mods.shift)
+    };
+    run_ops(Some(window::MAIN), &cell);
+    redraw_tool(key);
+    // Enter ends the typing, whatever it chose.
+    if vk == VK_RETURN && !listed {
+        give_back_focus();
+    }
+    // Ctrl+Z and Ctrl+Y are the field's own: the picture stays as it is.
+    let undo = mods.ctrl && !mods.alt && (vk.0 == u16::from(b'Z') || vk.0 == u16::from(b'Y'));
+    taken || listed || undo || !(chord || vk == VK_F11)
+}
+
+/// Every caption follows the program's focus.
+fn tool_focus(on: bool) {
+    let all = tools(|t| {
+        if !on {
+            t.grip = None;
+        }
+        t.open.iter().map(|e| (e.key, e.cell.clone())).collect::<Vec<_>>()
+    });
+    for (key, cell) in all {
+        {
+            let mut p = cell.borrow_mut();
+            p.active = on;
+            if on {
+                p.restart_caret();
+            } else {
+                (p.press, p.key_press, p.alt) = (None, None, false);
+            }
+        }
+        if !on {
+            close_drop(&cell);
+        }
+        redraw_tool(key);
+    }
+}
+
+/// An event of the window `id`, if it is the popup of a tool window's list.
+pub fn tool_popup(id: window::Id, e: &window::Event) -> bool {
+    let Some((key, cell, _)) = listing() else { return false };
+    if cell.borrow().drop.as_ref().and_then(|d| d.window) != Some(id) {
+        return false;
+    }
+    testing::count(e);
+    cell.borrow_mut().list_event(e);
+    run_ops(Some(window::MAIN), &cell);
+    redraw_tool(key);
+    true
 }
 
 /// `(x, y)` moved so a `w` x `h` window fits in `area` where it can.
@@ -2667,6 +3310,45 @@ mod tests {
         let p = &mut *cell.borrow_mut();
         let by = downcast::<Record>(&mut p.logic).unwrap().closed_by;
         p.done.then_some(by)
+    }
+
+    #[test]
+    fn a_tool_window_dragged_or_shrunk_around_stays_within_reach() {
+        let area = rc(3, 22, 603, 422);
+        set_tool_area(area);
+        let mut spec = Spec::tool("Test", 160, 80, true);
+        spec.min_size = (100, 36);
+        open_tool("test", spec, vec![Control::fill(1)], Box::new(Record::default()), (50, 50));
+        let within = |a: RECT| {
+            let r = tool_rect("test").unwrap();
+            assert!(r.left >= a.left && r.top >= a.top && r.right <= a.right && r.bottom <= a.bottom, "{r:?} in {a:?}");
+            r
+        };
+        let held = window::Held { left: true, ..Default::default() };
+        let drag = |from: (i32, i32), to: (i32, i32)| {
+            assert!(tool_input(&button_event(true, 1, from)));
+            let time = Duration::ZERO;
+            tool_input(&window::Event::Move { x: to.0, y: to.1, buttons: held, mods: Mods::default(), time });
+            tool_input(&button_event(false, 1, to));
+        };
+        for to in [(-500, -500), (5000, -500), (5000, 5000), (-500, 5000)] {
+            let r = within(area);
+            drag((r.left + 20, r.top + 8), to);
+            within(area);
+        }
+        // The border resizes it, no smaller than it may be and no wider than
+        // the area.
+        let r = within(area);
+        drag((r.right - 1, r.top + 40), (-900, r.top + 40));
+        assert_eq!(width(&within(area)), 100 + 2 * 4, "no narrower than its least width");
+        // The main window shrinks under it.
+        let small = rc(3, 22, 203, 122);
+        set_tool_area(small);
+        let r = tool_rect("test").unwrap();
+        assert_eq!((r.left.max(small.left), r.top), (r.left, r.top.max(small.top)));
+        assert!(r.top + 15 < small.bottom && r.left + 20 < small.right, "the caption: {r:?}");
+        close_tool("test");
+        assert!(tool_windows().is_empty());
     }
 
     #[test]

@@ -32,6 +32,7 @@ mod sys;
 mod testing;
 mod text;
 mod timing;
+mod toolwin;
 mod ui;
 mod uitext;
 mod widgets;
