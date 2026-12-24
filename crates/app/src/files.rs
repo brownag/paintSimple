@@ -45,20 +45,22 @@ use paint_core::palette;
 use crate::args::Args;
 use crate::codec::{self, Decoded, SaveFormat};
 use crate::commands::Command;
+use crate::dialogs::{Answer, Buttons, Icon};
 use crate::filedialog::{self, FileType};
 use crate::recovery::{self, Action, Orphan, Schedule};
 use crate::settings::{self, Parts, Placement, Settings};
 use crate::shared::ThemeId;
-use crate::{jobs, paths, ui};
+use crate::{jobs, panel, paths, ui, window};
 
 /// What these flows use of the window and the editor.
 #[cfg(not(test))]
 pub(crate) mod host {
+    pub(crate) use crate::dialogs::message_box;
     pub(crate) use crate::recovery::shut_down;
     pub(crate) use crate::ui::{
         document_replaced, editor_do, parts, refresh_status, theme, theme_blank, update_title, with_editor,
     };
-    pub(crate) use crate::window::{message_box, open_file, placement, save_file};
+    pub(crate) use crate::window::{open_file, placement, save_file};
 }
 
 /// The window and the editor as tests have them: an editor of their own, and
@@ -71,6 +73,7 @@ pub(crate) mod host {
 
     use paint_core::{Document, Editor, Response, View};
 
+    use crate::dialogs::{Answer, Buttons, Icon};
     pub(crate) use crate::recovery::remove as shut_down;
     use crate::settings::Parts;
     use crate::shared::ThemeId;
@@ -87,6 +90,8 @@ pub(crate) mod host {
         ));
         pub(crate) static PLACED: Cell<Placed> = Cell::new(Placed::default());
         pub(crate) static MESSAGE_BOX: RefCell<Option<MessageBox>> = const { RefCell::new(None) };
+        /// The default button of the last box shown.
+        pub(crate) static DEFAULT_BUTTON: Cell<Option<Answer>> = const { Cell::new(None) };
         pub(crate) static OPEN_FILE: RefCell<Option<OpenFile>> = const { RefCell::new(None) };
         pub(crate) static SAVE_FILE: RefCell<Option<SaveFile>> = const { RefCell::new(None) };
     }
@@ -119,9 +124,24 @@ pub(crate) mod host {
         PLACED.get()
     }
 
-    pub(crate) fn message_box(text: &str, buttons: &[&str], _default: usize, _cancel: usize) -> usize {
+    /// The stand-in is told the labels and names the button pressed by its
+    /// place; past them is a box that was closed or could not be shown.
+    pub(crate) fn message_box(
+        _owner: crate::window::Id,
+        _title: &str,
+        text: &str,
+        buttons: Buttons,
+        default: Answer,
+        _icon: Icon,
+    ) -> Answer {
         let show = MESSAGE_BOX.with_borrow(Clone::clone).expect("a test shows no message box");
-        show(text, buttons)
+        DEFAULT_BUTTON.set(Some(default));
+        let (labels, answers): (&[&str], &[Answer]) = match buttons {
+            Buttons::Ok => (&["OK"], &[Answer::Ok]),
+            Buttons::YesNo | Buttons::YesNoMustChoose => (&["Yes", "No"], &[Answer::Yes, Answer::No]),
+            Buttons::YesNoCancel => (&["Yes", "No", "Cancel"], &[Answer::Yes, Answer::No, Answer::Cancel]),
+        };
+        answers.get(show(text, labels)).copied().unwrap_or(Answer::Cancel)
     }
 
     pub(crate) fn open_file(_title: &str, _types: &[(String, String)], _folder: Option<&Path>) -> Option<PathBuf> {
@@ -142,29 +162,6 @@ pub(crate) mod host {
 /// How often [`on_timer`] is to be called: crash recovery and its offers.
 pub const TIMER: Duration = Duration::from_secs(1);
 const APP: &str = "paintSimple";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Buttons {
-    Ok,
-    YesNo,
-    YesNoCancel,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Icon {
-    Info,
-    Warning,
-    Error,
-    Question,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Answer {
-    Ok,
-    Cancel,
-    Yes,
-    No,
-}
 
 /// The Save As types, in the order the dialog lists them; the first
 /// extension is the one added to a name typed without one.
@@ -231,7 +228,8 @@ struct State {
 }
 
 struct Test {
-    answers: VecDeque<Answer>,
+    /// `None` lets the box appear.
+    answers: VecDeque<Option<Answer>>,
     /// `None` stands for Cancel.
     paths: VecDeque<Option<PathBuf>>,
     log: Option<PathBuf>,
@@ -382,7 +380,7 @@ fn write_recovery(node: paint_core::NodeId) {
 fn offer_recovery() {
     let Some(orphan) = with(|s| s.offer.take()).flatten() else { return };
     let text = "paintSimple closed unexpectedly. Recover the picture?";
-    match ask(text, Buttons::YesNo, Icon::Question) {
+    match ask(text, Buttons::YesNoMustChoose, Icon::Question) {
         Answer::Yes => {}
         Answer::No => return orphan.remove(),
         _ => return,
@@ -497,36 +495,36 @@ fn while_modal<R>(show: impl FnOnce() -> R) -> R {
     r
 }
 
-/// The system's message box; unattended, logged and answered from the
-/// queue instead. A Yes/No or Yes/No/Cancel box that is closed or cannot be
-/// shown answers Cancel.
-pub fn ask(text: &str, buttons: Buttons, _icon: Icon) -> Answer {
+/// A message box with its first button the default one.
+pub fn ask(text: &str, buttons: Buttons, icon: Icon) -> Answer {
+    let first = if buttons == Buttons::Ok { Answer::Ok } else { Answer::Yes };
+    ask_with(text, buttons, first, icon)
+}
+
+/// A message box over the frontmost window, titled with the program's name;
+/// unattended, logged and answered from the queue instead, unless the queue
+/// says to show it.
+fn ask_with(text: &str, buttons: Buttons, default: Answer, icon: Icon) -> Answer {
     let queued = with(|s| {
         s.test.as_mut().map(|t| {
-            let answer = t.answers.pop_front().unwrap_or(match buttons {
+            t.answers.pop_front().unwrap_or(Some(match buttons {
                 Buttons::Ok => Answer::Ok,
-                Buttons::YesNo | Buttons::YesNoCancel => Answer::No,
-            });
-            if let Some(log) = &t.log
-                && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log)
-            {
-                let _ = writeln!(f, "{}\t{:?}", text.replace('\n', "\\n"), answer);
-            }
-            answer
+                Buttons::YesNo | Buttons::YesNoMustChoose | Buttons::YesNoCancel => Answer::No,
+            }))
         })
     })
     .flatten();
-    queued.unwrap_or_else(|| {
-        // The labels, what each means, and the place returned for a box that
-        // is closed or cannot be shown.
-        let (labels, answers, cancel): (&[&str], &[Answer], usize) = match buttons {
-            Buttons::Ok => (&["OK"], &[Answer::Ok], 0),
-            Buttons::YesNo => (&["Yes", "No"], &[Answer::Yes, Answer::No], 2),
-            Buttons::YesNoCancel => (&["Yes", "No", "Cancel"], &[Answer::Yes, Answer::No, Answer::Cancel], 2),
-        };
-        let pressed = while_modal(|| host::message_box(text, labels, 0, cancel));
-        answers.get(pressed).copied().unwrap_or(Answer::Cancel)
-    })
+    let answer = queued.flatten().unwrap_or_else(|| {
+        let owner = panel::open_panels().first().copied().unwrap_or(window::MAIN);
+        while_modal(|| host::message_box(owner, APP, text, buttons, default, icon))
+    });
+    let log = with(|s| s.test.as_ref().and_then(|t| t.log.clone())).flatten();
+    if let Some(log) = log
+        && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log)
+    {
+        let _ = writeln!(f, "{}\t{:?}", text.replace('\n', "\\n"), answer);
+    }
+    answer
 }
 
 fn error(text: &str) {
@@ -819,7 +817,7 @@ fn save_as_then(then: Then) -> bool {
     // extension added to it.
     if target != path && target.exists() {
         let text = format!("{} already exists. Do you want to replace it?", display(&target));
-        if ask(&text, Buttons::YesNo, Icon::Warning) != Answer::Yes {
+        if ask_with(&text, Buttons::YesNo, Answer::No, Icon::Warning) != Answer::Yes {
             return false;
         }
     }
@@ -1030,7 +1028,8 @@ fn palette_format(path: &Path, type_index: usize) -> palette::Format {
 // ---- Test commands.
 
 /// A line `verb argument` from standard input, with `--unattended`. Verbs:
-/// `answer yes|no|cancel|ok` queues a message box's answer; `file <path>`
+/// `answer yes|no|cancel|ok` queues a message box's answer, `answer show`
+/// lets the box appear; `file <path>`
 /// queues a file window's (`file` alone queues a Cancel); `command <name>`
 /// names a menu command (new, open, save, save-as, exit, cut, copy, paste,
 /// copy-to, paste-from, get-colors, save-colors, select-all, the dialogs
@@ -1047,10 +1046,11 @@ pub fn test_command(line: &str) -> Option<Option<Command>> {
     match verb {
         "answer" => {
             let a = match arg {
-                "yes" => Answer::Yes,
-                "no" => Answer::No,
-                "ok" => Answer::Ok,
-                _ => Answer::Cancel,
+                "yes" => Some(Answer::Yes),
+                "no" => Some(Answer::No),
+                "ok" => Some(Answer::Ok),
+                "show" => None,
+                _ => Some(Answer::Cancel),
             };
             with(|s| s.test.as_mut().map(|t| t.answers.push_back(a)));
         }
@@ -1629,5 +1629,29 @@ mod tests {
         assert_eq!(v[0].0, "All Picture Files");
         assert!(v[0].1.contains("*.png") && v[0].1.contains("*.bmp"));
         assert_eq!(v.last().unwrap().1, "*.*");
+    }
+
+    /// Replacing a file that only the added extension names starts on No.
+    #[test]
+    fn the_replace_question_starts_on_no() {
+        let p = folder_for("replace-default");
+        begin(&args(&p.0, false));
+        std::fs::write(p.0.join("a.png"), b"kept").unwrap();
+        let typed = p.0.join("a");
+        host::SAVE_FILE.set(Some(Rc::new(move |_: &[(String, String)], _: &Path| Some((typed.clone(), Some(0))))));
+        host::MESSAGE_BOX.set(Some(Rc::new(|_: &str, _: &[&str]| 1)));
+        assert!(!save_as_then(None));
+        assert_eq!(host::DEFAULT_BUTTON.get(), Some(Answer::No));
+        assert_eq!(std::fs::read(p.0.join("a.png")).unwrap(), b"kept");
+    }
+
+    #[test]
+    fn answer_show_lets_the_box_appear() {
+        let p = program("show");
+        host::MESSAGE_BOX.set(Some(Rc::new(|_: &str, _: &[&str]| 0)));
+        run("answer show");
+        assert_eq!(ask("shown?", Buttons::YesNo, Icon::Question), Answer::Yes);
+        assert_eq!(ask("queued?", Buttons::YesNo, Icon::Question), Answer::No);
+        assert_eq!(std::fs::read_to_string(p.0.join("messages.log")).unwrap(), "shown?\tYes\nqueued?\tNo\n");
     }
 }
