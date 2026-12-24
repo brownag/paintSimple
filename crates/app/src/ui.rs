@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 
 use paint_core::editor::{ColorSlot, Colors, Cursor, FlipRotate, Key, MARK_MARGIN, Options};
 use paint_core::render::render_region;
+use paint_core::view::GRID_MIN_ZOOM;
 use paint_core::{Button, Editor, Mods, Pointer, Rect, Response, ToolId, Turn, View};
 
 use crate::args::Args;
@@ -46,8 +47,8 @@ use crate::settings::Settings;
 use crate::shared::ThemeId;
 use crate::sys::{
     HTCLIENT, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HTSYSMENU, RECT, VIRTUAL_KEY, VK_ADD, VK_BACK, VK_DELETE, VK_DOWN,
-    VK_END, VK_ESCAPE, VK_F4, VK_HOME, VK_INSERT, VK_LEFT, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT, VK_SPACE,
-    VK_SUBTRACT, VK_UP,
+    VK_END, VK_ESCAPE, VK_F4, VK_F10, VK_HOME, VK_INSERT, VK_LEFT, VK_MENU, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN,
+    VK_RIGHT, VK_SPACE, VK_SUBTRACT, VK_UP,
 };
 use crate::uitext::{self, Fonts};
 use crate::window::{self, Event, Held, MouseButton, SystemPointer};
@@ -71,6 +72,10 @@ pub const COLOR_BOX_IN_TOOL_BOX_SCREEN_H: i32 = 850;
 /// The pixels one wheel notch scrolls at UI scale 1: Windows' default of
 /// three lines of 32. SDL tells no setting of the system's.
 const WHEEL_NOTCH: i32 = 3 * 32;
+
+/// How long the pointer rests before a submenu opens or closes: Windows'
+/// default menu show delay.
+const SUBMENU_DELAY: Duration = Duration::from_millis(400);
 
 /// What holds the pointer from a press to its release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,13 +131,15 @@ struct Timers {
     tick: Option<Instant>,
     /// A held scroll-bar arrow or track.
     scroll: Option<Instant>,
+    /// The submenu delay.
+    menu: Option<Instant>,
     /// The files' second (crash recovery).
     files: Option<Instant>,
 }
 
 impl Timers {
     fn earliest(&self) -> Option<Instant> {
-        [self.tick, self.scroll, self.files].into_iter().flatten().min()
+        [self.tick, self.scroll, self.menu, self.files].into_iter().flatten().min()
     }
 }
 
@@ -143,8 +150,6 @@ struct App {
     theme: ThemeId,
     /// Extras > Themes > Blank Image in Theme Color.
     theme_blank: bool,
-    /// Extras > Low-Latency Drawing: kept only for the settings file.
-    low_latency: bool,
     /// What the View menu shows: the boxes, the status bar, the tool
     /// windows and fullscreen.
     parts: Parts,
@@ -152,6 +157,16 @@ struct App {
     scale: i32,
     fonts: Fonts,
     menus: Menus,
+    /// The windows that show the open menus.
+    popups: menu::Popups,
+    /// Alt went down and nothing has happened since: its release gives the
+    /// bar the focus.
+    alt_tap: bool,
+    /// The button whose press the menus took as they closed: its release
+    /// is theirs too.
+    menu_press: Option<MouseButton>,
+    /// Where the pointer was last seen, in window pixels.
+    pointer_at: Option<(i32, i32)>,
     geometry: Geometry,
     layout: Layout,
     rects: Rects,
@@ -319,12 +334,15 @@ impl App {
             view,
             theme: settings.theme,
             theme_blank: settings.theme_blank,
-            low_latency: settings.low_latency,
             parts: settings.parts,
             title: files::title(),
             scale: 1,
             fonts: uitext::fonts(96),
             menus: Menus::default(),
+            popups: menu::Popups::default(),
+            alt_tap: false,
+            menu_press: None,
+            pointer_at: None,
             geometry: Geometry::new(RECT::default(), 1, false, RECT::default(), false),
             layout: Layout::default(),
             rects: Rects::default(),
@@ -553,7 +571,11 @@ impl App {
 
     fn chrome_state(&self) -> chrome::State {
         let ed = &self.editor;
-        let message = if let Some(m) = files::busy_message() {
+        // The highlighted menu item's description, as the user is reading
+        // the menu, comes before the busy file operation's.
+        let message = if let Some(m) = self.menus.status() {
+            m.to_string()
+        } else if let Some(m) = files::busy_message() {
             m
         } else if let Some(i) = self.hover_button {
             match i {
@@ -706,6 +728,10 @@ impl App {
         if second {
             self.timers.files = Some(now + files::TIMER);
         }
+        if due(&mut self.timers.menu) {
+            // The delay opens and closes submenus; it chooses nothing.
+            self.menu_do(Menus::timer);
+        }
         if due(&mut self.timers.tick) {
             let r = self.editor.tick(window::now());
             self.apply(&r);
@@ -718,6 +744,9 @@ impl App {
     /// An event past the frame; returns the command a shortcut asks for,
     /// which runs once the app state is released.
     fn input(&mut self, e: &Event) -> Option<Command> {
+        if let Some(command) = self.menu_input(e) {
+            return command;
+        }
         match *e {
             Event::Move { x, y, buttons, mods, time } => self.pointer_moved((x, y), buttons, mods, time),
             Event::Button { button, down: true, x, y, mods, time, .. } => {
@@ -1128,7 +1157,8 @@ impl App {
     /// `Some` while a text box is open, with the caret's rectangle in window
     /// pixels, where an input method puts its window.
     fn wanted_text_input(&self) -> Option<Option<RECT>> {
-        self.editor.has_text_box().then(|| {
+        // Not under the menus, whose keys an input method must not eat.
+        (self.editor.has_text_box() && !self.menus.active).then(|| {
             self.editor.text_caret().map(|(caret, _)| {
                 let s = self.view.image_rect_on_screen(caret);
                 offset(rc(s.x, s.y, s.right(), s.bottom()), self.rects.view.left, self.rects.view.top)
@@ -1137,12 +1167,314 @@ impl App {
     }
 }
 
+/// What the menus ask of the app while they work.
+struct Live<'a>(&'a App);
+
+impl menu::Env for Live<'_> {
+    fn entries(&self, items: &'static [commands::Item]) -> Vec<menu::Entry> {
+        menu::entries(items, &files::recent_files(), &|c| self.0.command_state(c))
+    }
+
+    fn measure(&self, text: &str) -> i32 {
+        uitext::measure(self.0.fonts.normal, text, true).0
+    }
+
+    fn work_area(&self) -> RECT {
+        let main = self.0.rects.main;
+        offset(window::room(), -main.left, -main.top)
+    }
+}
+
+// ---- The menus. They work in the coordinates of the [`Layout`].
+
+impl App {
+    /// Whether command `c`'s item is greyed or checked.
+    fn command_state(&self, c: Command) -> commands::State {
+        let on = |enabled: bool| commands::State { enabled, checked: false };
+        let check = |checked: bool| commands::State { enabled: true, checked };
+        if files::busy() && !files::allowed_while_busy(c) {
+            return on(false);
+        }
+        let ed = &self.editor;
+        match c {
+            Command::Undo => on(ed.history().can_undo()),
+            Command::Repeat => on(ed.history().can_redo()),
+            Command::ClearSelection => on(ed.has_selection()),
+            // Milestone 5: the clipboard, Copy To, Paste From, Get and Save
+            // Colors.
+            Command::Cut
+            | Command::Copy
+            | Command::Paste
+            | Command::CopyTo
+            | Command::PasteFrom
+            | Command::GetColors
+            | Command::SaveColors => on(false),
+            Command::ToolBox => check(self.parts.tool_box),
+            Command::ColorBox => check(self.parts.color_box),
+            Command::ColorBoxInToolBox => {
+                commands::State { enabled: self.parts.color_box, checked: self.parts.color_box_in_tool_box }
+            }
+            Command::StatusBar => check(self.parts.status_bar),
+            Command::TextToolbar => check(self.parts.text_toolbar),
+            Command::ShowThumbnail => check(self.parts.thumbnail),
+            Command::Fullscreen => check(self.parts.fullscreen),
+            // Paint shows the grid from 400%; the item is greyed below it.
+            Command::ShowGrid => {
+                commands::State { enabled: self.view.zoom_pct >= GRID_MIN_ZOOM, checked: self.view.grid }
+            }
+            Command::DrawOpaque => check(ed.options().draw_opaque),
+            Command::BlendTransparency => check(ed.options().blend),
+            Command::Theme(t) => check(t == self.theme),
+            Command::ThemeBlank => check(self.theme_blank),
+            _ => on(true),
+        }
+    }
+
+    /// The menus' part of an event: `Some` when they took it, with the
+    /// command it chose.
+    fn menu_input(&mut self, e: &Event) -> Option<Option<Command>> {
+        let main = self.rects.main;
+        let local = |x: i32, y: i32| (x - main.left, y - main.top);
+        // A held stroke or scroll bar is not cut short.
+        let busy = self.hold.is_some();
+        let taken = |yes: bool| yes.then_some(None);
+        match *e {
+            Event::Move { x, y, .. } => {
+                self.pointer_at = Some((x, y));
+                if busy {
+                    return None;
+                }
+                let (x, y) = local(x, y);
+                let active = self.menus.active;
+                self.menu_do(|m, env| m.hover(x, y, env));
+                taken(active)
+            }
+            Event::Button { button, down, x, y, .. } => {
+                self.alt_tap = false;
+                let (x, y) = local(x, y);
+                let active = self.menus.active;
+                if !down && self.menu_press == Some(button) {
+                    self.menu_press = None;
+                    if !active {
+                        return Some(None);
+                    }
+                }
+                let takes = active || (down && !busy && button == MouseButton::Left && self.menus.on_title(x, y));
+                if !takes {
+                    return None;
+                }
+                if down {
+                    self.menu_press = Some(button);
+                }
+                match (button, down) {
+                    (MouseButton::Left, true) => Some(self.menu_do(|m, env| m.press(x, y, env))),
+                    (MouseButton::Left, false) => Some(self.menu_do(|m, env| m.release(x, y, env))),
+                    // The right button closes the menus from outside them.
+                    (MouseButton::Right, true) if self.menus.off_menus(x, y) => {
+                        self.close_menus();
+                        Some(None)
+                    }
+                    _ => Some(None),
+                }
+            }
+            Event::Wheel { .. } => {
+                self.alt_tap = false;
+                None
+            }
+            Event::Leave => {
+                if !busy {
+                    self.menu_do(|m, _| {
+                        m.leave();
+                        Default::default()
+                    });
+                }
+                None
+            }
+            Event::Focus(false) => {
+                self.alt_tap = false;
+                self.menu_press = None;
+                self.close_menus();
+                None
+            }
+            Event::Key { vk, down, repeat, mods } => self.menu_key(vk, down, repeat, mods),
+            // Under the menus, the keys below are the mnemonics.
+            Event::Text(_) => taken(self.menus.active),
+            _ => None,
+        }
+    }
+
+    /// A key: Alt let go with nothing in between and F10 give the bar the
+    /// focus or take it away; Alt with a title's letter opens its menu; and
+    /// while the menus are active every key is theirs.
+    fn menu_key(&mut self, vk: VIRTUAL_KEY, down: bool, repeat: bool, mods: Mods) -> Option<Option<Command>> {
+        let busy = self.hold.is_some();
+        // AltGr is Ctrl and the right Alt on Windows.
+        let chord = mods.ctrl || mods.shift;
+        if vk == VK_MENU {
+            if down {
+                if !repeat {
+                    self.alt_tap = !self.alt_tap && !chord && !busy;
+                }
+            } else if std::mem::take(&mut self.alt_tap) && !chord && !busy {
+                self.toggle_menus();
+            }
+            return Some(None);
+        }
+        self.alt_tap = false;
+        // Shift+F10 is the context menu's key.
+        if vk == VK_F10 && !mods.shift {
+            if down && !repeat && (self.menus.active || !busy) {
+                self.toggle_menus();
+            }
+            return Some(None);
+        }
+        if !down {
+            return None;
+        }
+        // A letter's or digit's code is its character in upper case; the
+        // codes of other keys, F4's among them, are lower-case letters' too.
+        let character = u8::try_from(vk.0)
+            .ok()
+            .filter(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            .map(|c| char::from(c.to_ascii_lowercase()));
+        if self.menus.active {
+            let key = match vk {
+                VK_LEFT => Some(menu::Key::Left),
+                VK_RIGHT => Some(menu::Key::Right),
+                VK_UP => Some(menu::Key::Up),
+                VK_DOWN => Some(menu::Key::Down),
+                VK_RETURN => Some(menu::Key::Enter),
+                VK_ESCAPE => Some(menu::Key::Escape),
+                _ => character.map(menu::Key::Char),
+            };
+            return Some(key.and_then(|k| self.menu_do(|m, env| m.key(k, env))));
+        }
+        let c = character.filter(|_| mods.alt && !chord && !busy)?;
+        let mut opened = false;
+        self.menu_do(|m, env| {
+            opened = m.open_by_mnemonic(c, env);
+            Default::default()
+        });
+        opened.then_some(None)
+    }
+
+    fn toggle_menus(&mut self) {
+        self.menu_do(|m, _| {
+            m.toggle();
+            Default::default()
+        });
+    }
+
+    fn close_menus(&mut self) {
+        self.menu_do(|m, _| {
+            m.cancel();
+            Default::default()
+        });
+    }
+
+    /// Runs an event on the menus and carries out what it asks, but for the
+    /// chosen command, which is returned to be run without the app's state.
+    /// The popup windows follow in [`sync`].
+    fn menu_do(&mut self, f: impl FnOnce(&mut Menus, &dyn menu::Env) -> menu::Effects) -> Option<Command> {
+        // Out of the app while they read it.
+        let mut m = std::mem::take(&mut self.menus);
+        let (was, looks) = (m.active, m.looks());
+        let effects = f(&mut m, &Live(self));
+        let (active, changed) = (m.active, m.looks() != looks);
+        if active && let Some((x, y)) = self.pointer_at {
+            m.seed((x - self.rects.main.left, y - self.rects.main.top));
+        }
+        self.menus = m;
+        match effects.timer {
+            menu::Timer::Start => self.timers.menu = Some(Instant::now() + SUBMENU_DELAY),
+            menu::Timer::Stop => self.timers.menu = None,
+            menu::Timer::Keep => {}
+        }
+        if !active {
+            self.timers.menu = None;
+        } else if !was {
+            // The pointer and the status bar are the menus' now.
+            self.leave_view();
+            self.hover_button = None;
+            self.hover_alpha = None;
+        }
+        if changed {
+            self.damage_chrome(self.layout.menu_bar);
+        }
+        self.refresh_status();
+        effects.run
+    }
+
+    /// Brings the popup windows in line with the menus.
+    fn sync_popups(&mut self) {
+        let origin = (self.rects.main.left, self.rects.main.top);
+        let (theme, font) = (self.theme.theme(), self.fonts.normal);
+        if let Err(e) = self.popups.sync(&mut self.menus, origin, theme, font) {
+            eprintln!("paintSimple: no menu can be opened: {e}");
+            self.close_menus();
+            self.popups.close();
+        }
+    }
+
+    /// What happened to a popup: the pointer's place becomes the main
+    /// window's. What names a popup already closed is dropped.
+    fn popup_event(&mut self, id: window::Id, e: Event) -> Option<Command> {
+        let level = self.popups.level(&self.menus, id)?;
+        let at = window::rect_of(id);
+        let e = match e {
+            Event::Move { x, y, buttons, mods, time } => {
+                Event::Move { x: x + at.left, y: y + at.top, buttons, mods, time }
+            }
+            Event::Button { button, down, clicks, x, y, mods, time } => {
+                Event::Button { button, down, clicks, x: x + at.left, y: y + at.top, mods, time }
+            }
+            Event::Exposed | Event::Resized | Event::ScaleChanged => {
+                self.popups.stale(level);
+                return None;
+            }
+            // sway closes popups when another window gets the focus.
+            Event::Close => {
+                self.close_menus();
+                return None;
+            }
+            Event::Key { .. } | Event::Text(_) => e,
+            _ => return None,
+        };
+        testing::count(&e);
+        // The menu is where its window is.
+        let p = &mut self.menus.popups[level];
+        (p.x, p.y) = (at.left - self.rects.main.left, at.top - self.rects.main.top);
+        self.input(&e)
+    }
+
+    /// The menu bar's titles and the open menus' items, for a test.
+    fn menu_places(&self) -> (Vec<RECT>, Vec<Vec<testing::Row>>) {
+        let titles = (0..commands::MENUS.len()).map(|i| self.menus.title_box(i)).collect();
+        let rows = |p: &menu::Popup| {
+            let items = p.entries.iter().enumerate().filter(|(_, e)| e.kind != menu::Kind::Separator);
+            items
+                .map(|(i, e)| testing::Row {
+                    rect: rc(p.x, p.y + p.geom.rows[i].0, p.x + p.geom.w, p.y + p.geom.rows[i].1),
+                    label: e.label.replace("&&", "\0").replace('&', "").replace('\0', "&"),
+                    enabled: e.enabled,
+                    checked: e.mark != menu::Mark::None,
+                    highlighted: p.hot == Some(i),
+                })
+                .collect()
+        };
+        (titles, self.menus.popups.iter().map(rows).collect())
+    }
+}
+
 impl App {
     /// The answer to a test's `layout`.
     fn layout_line(&self) -> String {
         let all = Rect::new(0, 0, self.view.image_w, self.view.image_h);
         let s = self.view.image_rect_on_screen(all);
+        let (titles, popups) = self.menu_places();
         testing::layout_line(&testing::Places {
+            titles,
+            popups,
             window: self.size,
             geometry: &self.geometry,
             layout: &self.layout,
@@ -1165,6 +1497,7 @@ impl App {
             image: (self.view.image_w, self.view.image_h),
             tool: ToolId::ALL.iter().position(|&t| t == tool).unwrap_or(0),
             textbox: self.editor.has_text_box(),
+            menus: self.menus.active,
             title: &self.title,
         })
     }
@@ -1210,6 +1543,12 @@ fn set_pointer(shape: Shape, scale: i32) {
 
 /// Gives the system what the handlers want of it, where that changed.
 fn sync() {
+    with_app(|a| {
+        a.sync_popups();
+        // Under the menus the system takes no press for itself: one on the
+        // caption closes them, as under the Win32 program's capture.
+        HIT.set((!a.menus.active).then_some(a.geometry));
+    });
     let Some((pointer, text)) = with_app(|a| {
         let p = a.wanted_pointer();
         let t = a.wanted_text_input();
@@ -1274,13 +1613,16 @@ fn event(e: Event) {
             with_app(|a| a.focus(active));
             input(&e);
         }
-        _ => match with_app(|a| a.frame_event(&e)).unwrap_or(Action::Pass) {
-            Action::Pass => input(&e),
-            Action::Taken => {}
-            Action::Minimize => window::minimize(),
-            Action::Maximize => window::toggle_maximize(),
-            Action::Close => close(),
-        },
+        // While the menus are active the frame's buttons are not pressed.
+        _ => {
+            match with_app(|a| if a.menus.active { Action::Pass } else { a.frame_event(&e) }).unwrap_or(Action::Pass) {
+                Action::Pass => input(&e),
+                Action::Taken => {}
+                Action::Minimize => window::minimize(),
+                Action::Maximize => window::toggle_maximize(),
+                Action::Close => close(),
+            }
+        }
     }
 }
 
@@ -1289,6 +1631,7 @@ fn event(e: Event) {
 /// input. A held stroke is dropped, then `files::exit` asks and saves; it
 /// waits for a file operation and does nothing under a system window.
 fn close() {
+    close_menus();
     with_app(App::lose_hold);
     files::exit();
 }
@@ -1296,6 +1639,23 @@ fn close() {
 /// The mouse and the keyboard, past the frame.
 fn input(e: &Event) {
     if let Some(c) = with_app(|a| a.input(e)).flatten() {
+        run_command(c);
+    }
+    compress_history();
+}
+
+/// Closes the menus and their windows at once, before anything opens a
+/// window of the system's.
+fn close_menus() {
+    with_app(|a| {
+        a.close_menus();
+        a.popups.close();
+    });
+}
+
+/// What happens to a menu's window.
+fn popup_event(id: window::Id, e: Event) {
+    if let Some(c) = with_app(|a| a.popup_event(id, e)).flatten() {
         run_command(c);
     }
     compress_history();
@@ -1382,9 +1742,11 @@ pub(crate) fn run(args: Args, settings: Settings, editor: Editor) -> Result<(), 
         }
         let Some((false, until)) = with_app(|a| (a.quit, a.timers.earliest())) else { break };
         for (window, e) in window::wait(until) {
-            // Nothing opens popups or dialogs yet.
+            // Nothing opens dialogs yet: the other windows are menus.
             if window == window::MAIN {
                 event(e);
+            } else {
+                popup_event(window, e);
             }
         }
         run_timers(Instant::now());
@@ -1539,11 +1901,6 @@ pub(crate) fn parts() -> Parts {
     with_app(|a| a.parts).unwrap_or_default()
 }
 
-/// Extras > Low-Latency Drawing.
-pub(crate) fn low_latency() -> bool {
-    with_app(|a| a.low_latency).unwrap_or(true)
-}
-
 /// Shows or hides parts of the window and lays it out again.
 pub(crate) fn set_parts(p: Parts) {
     with_app(|a| {
@@ -1590,6 +1947,7 @@ pub(crate) fn set_theme(id: ThemeId) {
 
 /// Runs a menu command, from the menu bar, a shortcut or a button.
 pub(crate) fn run_command(c: Command) {
+    close_menus();
     if files::busy() && !files::allowed_while_busy(c) {
         return;
     }
@@ -1636,9 +1994,6 @@ pub(crate) fn run_command(c: Command) {
             ed.set_options(Options { blend: !o.blend, ..o })
         }),
         Command::Theme(t) => set_theme(t),
-        Command::LowLatency => {
-            with_app(|a| a.low_latency = !a.low_latency);
-        }
         Command::ThemeBlank => {
             let old = blank_color(theme(), theme_blank());
             with_app(|a| a.theme_blank = !a.theme_blank);
@@ -1666,9 +2021,7 @@ pub(crate) fn run_command(c: Command) {
         | Command::CopyTo
         | Command::PasteFrom
         | Command::GetColors
-        | Command::SaveColors
-        | Command::Integration
-        | Command::HidePaintEdit => {}
+        | Command::SaveColors => {}
     }
 }
 
@@ -1699,6 +2052,7 @@ mod tests {
     use paint_core::{Button, Document, Mods, Pointer};
 
     use super::*;
+    use crate::sys::VK_TAB;
 
     /// Magenta with no alpha, which nothing draws: opaque magenta is in the
     /// palette.
@@ -1808,9 +2162,9 @@ mod tests {
         let now = Instant::now();
         let at = |ms| Some(now + Duration::from_millis(ms));
         assert_eq!(Timers::default().earliest(), None);
-        assert_eq!(Timers { tick: at(30), scroll: at(10), files: at(20) }.earliest(), at(10));
+        assert_eq!(Timers { tick: at(30), scroll: at(10), menu: None, files: at(20) }.earliest(), at(10));
         assert_eq!(Timers { files: at(1000), ..Timers::default() }.earliest(), at(1000));
-        assert_eq!(Timers { tick: at(5), files: at(20), scroll: None }.earliest(), at(5));
+        assert_eq!(Timers { tick: at(5), files: at(20), scroll: None, menu: None }.earliest(), at(5));
     }
 
     #[test]
@@ -2155,6 +2509,155 @@ mod tests {
         button(&mut a, MouseButton::Left, from, false);
         roll(&mut a, 1.0, from, true);
         assert!(a.view.zoom_pct > 100);
+    }
+
+    /// A key with the modifiers `mods`, down then up; the command either
+    /// chose.
+    fn tap(a: &mut App, vk: VIRTUAL_KEY, mods: Mods) -> Option<Command> {
+        let mut send = |down| a.input(&Event::Key { vk, down, repeat: false, mods });
+        let (down, up) = (send(true), send(false));
+        down.or(up)
+    }
+
+    /// A left button event at `at`, and the command it chose.
+    fn left(a: &mut App, (x, y): (i32, i32), down: bool) -> Option<Command> {
+        let (mods, time) = (Mods::default(), Duration::ZERO);
+        a.input(&Event::Button { button: L, down, clicks: 1, x, y, mods, time })
+    }
+
+    fn title(a: &App, i: usize) -> (i32, i32) {
+        chrome_at(a, a.menus.title_box(i))
+    }
+
+    /// The window pixel of item `label` of the open menu at `level`.
+    fn item(a: &App, level: usize, label: &str) -> (i32, i32) {
+        let (_, popups) = a.menu_places();
+        let row = popups[level].iter().find(|r| r.label == label).unwrap_or_else(|| panic!("{label}"));
+        chrome_at(a, row.rect)
+    }
+
+    const ALT: Mods = Mods { alt: true, ctrl: false, shift: false };
+
+    #[test]
+    fn an_alt_tap_gives_the_bar_the_focus_and_a_second_takes_it_away() {
+        let mut a = shown(100);
+        tap(&mut a, VK_MENU, ALT);
+        assert!(a.menus.active && a.menus.popups.is_empty());
+        tap(&mut a, VK_MENU, ALT);
+        assert!(!a.menus.active);
+        tap(&mut a, VK_F10, Mods::default());
+        assert!(a.menus.active);
+        tap(&mut a, VK_F10, Mods::default());
+        assert!(!a.menus.active);
+
+        // Nothing may come between Alt's press and its release.
+        let spot = at(&a, 10, 10);
+        let down = Event::Key { vk: VK_MENU, down: true, repeat: false, mods: ALT };
+        let up = Event::Key { vk: VK_MENU, down: false, repeat: false, mods: Mods::default() };
+        let between = [
+            Event::Key { vk: VK_TAB, down: true, repeat: false, mods: ALT },
+            Event::Button { button: R, down: false, clicks: 1, x: 0, y: 0, mods: ALT, time: Duration::ZERO },
+            Event::Wheel { dx: 0.0, dy: 1.0, x: spot.0, y: spot.1, mods: ALT },
+            Event::Focus(false),
+        ];
+        for e in between {
+            a.input(&down);
+            a.input(&e);
+            a.input(&up);
+            assert!(!a.menus.active, "{e:?}");
+        }
+        // AltGr on Windows is Ctrl and the right Alt; Shift makes a chord too.
+        for mods in [Mods { ctrl: true, ..ALT }, Mods { shift: true, ..ALT }] {
+            tap(&mut a, VK_MENU, mods);
+            assert!(!a.menus.active, "{mods:?}");
+        }
+        // A repeat of Alt itself is nothing between.
+        a.input(&down);
+        a.input(&Event::Key { vk: VK_MENU, down: true, repeat: true, mods: ALT });
+        a.input(&up);
+        assert!(a.menus.active);
+    }
+
+    #[test]
+    fn alt_with_a_title_s_letter_opens_its_menu_and_a_letter_runs_an_item() {
+        let mut a = shown(100);
+        assert_eq!(tap(&mut a, VIRTUAL_KEY(u16::from(b'F')), ALT), None);
+        assert_eq!(a.menus.popups.len(), 1);
+        assert_eq!(a.chrome_state().message, "Creates new image.");
+        // Its characters are not typed, and its keys are not shortcuts.
+        assert_eq!(tap(&mut a, VK_F4, Mods::default()), None);
+        assert_eq!(tap(&mut a, VIRTUAL_KEY(u16::from(b'N')), Mods::default()), Some(Command::New));
+        assert!(!a.menus.active);
+    }
+
+    #[test]
+    fn a_drag_from_a_title_runs_the_item_under_the_release() {
+        let mut a = shown(100);
+        let view = title(&a, 2);
+        assert_eq!(left(&mut a, view, true), None);
+        let zoom = item(&a, 0, "Zoom");
+        move_to(&mut a, zoom, Some(L));
+        a.run_timers(Instant::now() + SUBMENU_DELAY);
+        let large = item(&a, 1, "Large Size");
+        move_to(&mut a, large, Some(L));
+        assert_eq!(left(&mut a, large, false), Some(Command::ZoomLarge));
+        assert!(!a.menus.active && a.timers.menu.is_none());
+    }
+
+    #[test]
+    fn a_click_off_the_menus_closes_them_and_does_nothing_more() {
+        let mut a = shown(100);
+        let (file, spot) = (title(&a, 0), at(&a, 10, 10));
+        left(&mut a, file, true);
+        left(&mut a, file, false);
+        assert!(a.menus.active);
+        left(&mut a, spot, true);
+        assert!(!a.menus.active && a.hold.is_none());
+        assert_eq!(a.menu_press, Some(L));
+        left(&mut a, spot, false);
+        assert_eq!((a.menu_press, ink(&a)), (None, vec![]));
+    }
+
+    #[test]
+    fn no_menu_opens_during_a_stroke() {
+        let mut a = shown(100);
+        let spot = at(&a, 10, 10);
+        left(&mut a, spot, true);
+        tap(&mut a, VK_MENU, ALT);
+        tap(&mut a, VK_F10, Mods::default());
+        tap(&mut a, VIRTUAL_KEY(u16::from(b'F')), ALT);
+        let file = title(&a, 0);
+        move_to(&mut a, file, Some(L));
+        button(&mut a, R, file, true);
+        assert!(!a.menus.active);
+    }
+
+    #[test]
+    fn the_clipboard_and_colour_file_items_are_greyed() {
+        let mut a = shown(100);
+        let r = a.editor.select_all();
+        a.apply(&r);
+        for (title, greyed) in [
+            ('E', &["Cut", "Copy", "Paste", "Copy To...", "Paste From..."][..]),
+            ('C', &["Get Colors...", "Save Colors..."]),
+        ] {
+            tap(&mut a, VIRTUAL_KEY(title as u16), ALT);
+            let (_, popups) = a.menu_places();
+            for label in greyed {
+                let row = popups[0].iter().find(|r| r.label == *label).expect(label);
+                assert!(!row.enabled, "{label}");
+            }
+            assert!(popups[0].iter().any(|r| r.enabled));
+            a.close_menus();
+        }
+    }
+
+    #[test]
+    fn a_lost_focus_closes_the_menus() {
+        let mut a = shown(100);
+        tap(&mut a, VIRTUAL_KEY(u16::from(b'F')), ALT);
+        a.input(&Event::Focus(false));
+        assert!(!a.menus.active && a.menus.popups.is_empty());
     }
 
     #[test]

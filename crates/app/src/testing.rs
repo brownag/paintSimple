@@ -6,6 +6,8 @@
 //!
 //! `layout` and `state` answer in JSON on one line. Rectangles are
 //! `[x,y,width,height]` in window pixels, zero-sized where a part is hidden.
+//! `layout` lists the menu bar's titles and, for each open menu, its items
+//! (separators left out).
 //! The counts in `state` let a test wait until all it sent has been handled:
 //! a line is answered only once what came before it has been presented.
 
@@ -18,7 +20,7 @@ use crate::chrome::{Chooser, Hit, Layout, NORMAL_SIZE, SWATCHES, TOOLS};
 use crate::draw::{offset, rc};
 use crate::frame::Geometry;
 use crate::scrollbar::{Bar, Part};
-use crate::sys::RECT;
+use crate::sys::{RECT, VK_MENU};
 use crate::window::{self, Event};
 
 /// What the reader thread hands to the UI thread.
@@ -122,7 +124,7 @@ pub fn count(e: &Event) {
             c.wheels += 1;
             c.pointer = Some((x, y));
         }
-        Event::Key { .. } => c.keys += 1,
+        Event::Key { vk, .. } if vk != VK_MENU => c.keys += 1,
         Event::Text(ref s) => c.chars += s.chars().count() as u64,
         _ => return,
     }
@@ -140,6 +142,8 @@ pub struct State<'a> {
     /// The tool's place in `ToolId::ALL`.
     pub tool: usize,
     pub textbox: bool,
+    /// The menus have the mouse and the keyboard.
+    pub menus: bool,
     pub title: &'a str,
 }
 
@@ -162,7 +166,7 @@ pub fn state_line(s: &State) -> String {
     let pointer = c.pointer.map_or("null".to_string(), |(x, y)| format!("[{x},{y}]"));
     format!(
         "{{\"moves\":{},\"buttons\":{},\"wheels\":{},\"keys\":{},\"chars\":{},\"pointer\":{pointer},\"busy\":{},\
-         \"jobs\":{},\"zoom\":{},\"scroll\":[{},{}],\"image\":[{},{}],\"tool\":{},\"textbox\":{},\"title\":{}}}",
+         \"jobs\":{},\"zoom\":{},\"scroll\":[{},{}],\"image\":[{},{}],\"tool\":{},\"textbox\":{},\"menus\":{},\"title\":{}}}",
         c.moves,
         c.buttons,
         c.wheels,
@@ -177,6 +181,7 @@ pub fn state_line(s: &State) -> String {
         s.image.1,
         s.tool,
         u8::from(s.textbox),
+        u8::from(s.menus),
         quoted(s.title),
     )
 }
@@ -195,6 +200,21 @@ pub struct Places<'a> {
     /// The scroll bars shown, horizontal first, from the canvas area's
     /// origin.
     pub bars: [Option<Bar>; 2],
+    /// The menu bar's titles, from the same origin as [`Self::layout`].
+    pub titles: Vec<RECT>,
+    /// The items of each open menu, the bar's first.
+    pub popups: Vec<Vec<Row>>,
+}
+
+/// An item of an open menu.
+pub struct Row {
+    /// From the same origin as [`Places::layout`].
+    pub rect: RECT,
+    /// As shown, without the mnemonic's mark.
+    pub label: String,
+    pub enabled: bool,
+    pub checked: bool,
+    pub highlighted: bool,
 }
 
 fn rect(r: RECT) -> String {
@@ -250,10 +270,20 @@ pub fn layout_line(p: &Places) -> String {
             in_area(part(Part::Forward))
         )
     };
+    let row = |r: &Row| {
+        format!(
+            "{{\"rect\":{},\"label\":{},\"enabled\":{},\"checked\":{},\"highlighted\":{}}}",
+            at(r.rect),
+            quoted(&r.label),
+            u8::from(r.enabled),
+            u8::from(r.checked),
+            u8::from(r.highlighted)
+        )
+    };
     format!(
         "{{\"window\":[{},{}],\"scale\":{},\"view\":{},\"canvas\":{},\"area\":{},\"menu\":{},\"toolbox\":{},\"colorbox\":{},\
          \"status\":{},\"tools\":{},\"fit\":{},\"normal\":{},\"options\":{},\"colors\":{},\"swatches\":{},\
-         \"alpha\":{},\"hscroll\":{},\"vscroll\":{},\"minimize\":{},\"maximize\":{},\"close\":{}}}",
+         \"alpha\":{},\"hscroll\":{},\"vscroll\":{},\"minimize\":{},\"maximize\":{},\"close\":{},\"titles\":{},\"popups\":{}}}",
         p.window.0,
         p.window.1,
         l.scale,
@@ -276,6 +306,8 @@ pub fn layout_line(p: &Places) -> String {
         rect(g.minimize),
         rect(g.maximize),
         rect(g.close),
+        list(p.titles.iter().map(|&r| at(r))),
+        list(p.popups.iter().map(|rows| list(rows.iter().map(row)))),
     )
 }
 
@@ -324,12 +356,13 @@ mod tests {
             image: (7, 8),
             tool: 9,
             textbox: false,
+            menus: false,
             title: "a \"b\" \\\n é",
         });
         assert_eq!(
             line,
             "{\"moves\":1,\"buttons\":0,\"wheels\":0,\"keys\":0,\"chars\":2,\"pointer\":[3,4],\"busy\":1,\
-             \"jobs\":2,\"zoom\":100,\"scroll\":[5,6],\"image\":[7,8],\"tool\":9,\"textbox\":0,\
+             \"jobs\":2,\"zoom\":100,\"scroll\":[5,6],\"image\":[7,8],\"tool\":9,\"textbox\":0,\"menus\":0,\
              \"title\":\"a \\\"b\\\" \\\\\\u000a é\"}"
         );
     }
