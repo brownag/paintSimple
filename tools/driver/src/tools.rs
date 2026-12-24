@@ -63,6 +63,12 @@ pub struct Picture {
 }
 
 impl Picture {
+    /// A picture of the output, or a part of one, as a picture of pixels.
+    pub(crate) fn from_rgb(width: u32, height: u32, rgb: &[u8]) -> Self {
+        let pixels = rgb.as_chunks::<3>().0.iter().map(|p| u32::from_be_bytes([255, p[0], p[1], p[2]])).collect();
+        Self { width, height, pixels }
+    }
+
     fn of(doc: &Document) -> Self {
         Self { width: doc.width(), height: doc.height(), pixels: doc.pixels().to_vec() }
     }
@@ -92,7 +98,7 @@ fn read_png(data: &[u8]) -> Result<Picture, String> {
     Ok(Picture { width: info.width, height: info.height, pixels })
 }
 
-fn write_png(path: &Path, p: &Picture) -> Result<(), String> {
+pub(crate) fn write_png(path: &Path, p: &Picture) -> Result<(), String> {
     let text = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
     let file = std::fs::File::create(path).map_err(|e| text(&e))?;
     let mut encoder = png::Encoder::new(file, p.width, p.height);
@@ -131,16 +137,16 @@ fn keep(label: &str, program: &Picture, direct: &Picture) -> Result<PathBuf, Str
 // ---- What the program says.
 
 #[derive(Clone, Copy, Debug, Default)]
-struct Counts {
-    moves: u64,
-    buttons: u64,
+pub(crate) struct Counts {
+    pub(crate) moves: u64,
+    pub(crate) buttons: u64,
     wheels: u64,
-    keys: u64,
+    pub(crate) keys: u64,
     chars: u64,
 }
 
 impl Counts {
-    fn reached(self, sent: Self) -> bool {
+    pub(crate) fn reached(self, sent: Self) -> bool {
         self.moves >= sent.moves
             && self.buttons >= sent.buttons
             && self.wheels >= sent.wheels
@@ -149,18 +155,19 @@ impl Counts {
     }
 }
 
-struct State {
-    counts: Counts,
-    idle: bool,
-    zoom: u32,
+pub(crate) struct State {
+    pub(crate) counts: Counts,
+    pub(crate) idle: bool,
+    pub(crate) zoom: u32,
     scroll: (i32, i32),
     image: (i32, i32),
     tool: usize,
     textbox: bool,
-    title: String,
+    pub(crate) menus: bool,
+    pub(crate) title: String,
 }
 
-fn parse_state(line: &str) -> Result<State, String> {
+pub(crate) fn parse_state(line: &str) -> Result<State, String> {
     let v: Value = serde_json::from_str(line).map_err(|e| format!("state: {e}: {line}"))?;
     let n = |k: &str| v[k].as_u64().ok_or_else(|| format!("state has no {k}: {line}"));
     let pair = |k: &str| -> Result<(i32, i32), String> {
@@ -181,17 +188,18 @@ fn parse_state(line: &str) -> Result<State, String> {
         image: pair("image")?,
         tool: n("tool")? as usize,
         textbox: n("textbox")? == 1,
+        menus: n("menus")? == 1,
         title: v["title"].as_str().unwrap_or_default().to_owned(),
     })
 }
 
 /// `[x,y,width,height]` of `layout`.
-fn rect(v: &Value) -> Result<Rect, String> {
+pub(crate) fn rect(v: &Value) -> Result<Rect, String> {
     let n = |i: usize| v[i].as_i64().map(|n| n as i32).ok_or_else(|| format!("layout: not a rectangle: {v}"));
     Ok(Rect::new(n(0)?, n(1)?, n(2)?, n(3)?))
 }
 
-fn centre(r: Rect) -> Result<(u32, u32), String> {
+pub(crate) fn centre(r: Rect) -> Result<(u32, u32), String> {
     if r.w <= 0 || r.h <= 0 {
         return Err("layout: the part to click is hidden".into());
     }

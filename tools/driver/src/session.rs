@@ -388,7 +388,7 @@ pub enum Backend {
 /// The program's window, as sway has it.
 pub struct WindowInfo {
     /// Sway's number for it.
-    id: u64,
+    pub id: u64,
     /// `xdg_shell` or `xwayland`.
     pub shell: String,
     /// x, y, width and height, in points.
@@ -630,6 +630,37 @@ impl Session {
             }
         }
         Ok(window)
+    }
+
+    /// Tells sway to do `command`.
+    pub fn sway(&self, command: &str) -> Result<(), String> {
+        let reply = self.swaymsg(&[command])?;
+        match reply[0]["success"].as_bool() {
+            Some(true) => Ok(()),
+            _ => Err(format!("sway: {command}: {reply}")),
+        }
+    }
+
+    /// The window that sway numbers `id`, which pointer positions are in from
+    /// now on.
+    pub fn window(&mut self, id: u64) -> Result<WindowInfo, String> {
+        let wanted = |node: &Value| node["id"].as_u64() == Some(id);
+        let window = poll("a window", || Ok(find_window(&self.ask("get_tree")?, &wanted)))?;
+        self.window = window.rect;
+        Ok(window)
+    }
+
+    /// Waits until sway has no window `id`: under Wine, where a window is
+    /// found by its class, the next program's must not be taken for this one.
+    pub fn gone(&self, id: u64) -> Result<(), String> {
+        let wanted = |node: &Value| node["id"].as_u64() == Some(id);
+        poll("a window to go", || Ok(find_window(&self.ask("get_tree")?, &wanted).is_none().then_some(())))
+    }
+
+    /// A window other than `id`, once sway shows one.
+    pub fn other_window(&self, id: u64) -> Result<u64, String> {
+        let wanted = |node: &Value| node["id"].as_u64() != Some(id);
+        poll("a second window", || Ok(find_window(&self.ask("get_tree")?, &wanted).map(|w| w.id)))
     }
 
     /// Pixels per point of the program: sway enlarges an X11 program's picture
