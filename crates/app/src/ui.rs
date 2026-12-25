@@ -52,7 +52,7 @@ use crate::sys::{
 };
 use crate::uitext::{self, Fonts};
 use crate::window::{self, Event, Held, MouseButton, SystemPointer};
-use crate::{files, jobs, panel, testing, timing, toolwin};
+use crate::{dialogs, files, jobs, panel, screen, testing, timing, toolwin};
 
 /// The smallest the window can be made, in pixels.
 const MIN_SIZE: (i32, i32) = (300, 200);
@@ -71,7 +71,7 @@ pub const COLOR_BOX_IN_TOOL_BOX_SCREEN_H: i32 = 850;
 
 /// The pixels one wheel notch scrolls at UI scale 1: Windows' default of
 /// three lines of 32. SDL tells no setting of the system's.
-const WHEEL_NOTCH: i32 = 3 * 32;
+pub(crate) const WHEEL_NOTCH: i32 = 3 * 32;
 
 /// How long the pointer rests before a submenu opens or closes: Windows'
 /// default menu show delay.
@@ -159,6 +159,16 @@ struct App {
     menus: Menus,
     /// The windows that show the open menus.
     popups: menu::Popups,
+    /// View > Fullscreen Image, while it shows: it covers the window and takes
+    /// all input. The layout under it is left as it was.
+    bitmap: Option<screen::Bitmap>,
+    /// Whether the window was fullscreen when last looked at (`flush`).
+    fullscreen: bool,
+    /// The swatch last pressed, and whether with the right button.
+    last_swatch: Option<(usize, bool)>,
+    /// A double click asks for Edit Colors on this swatch, for this slot,
+    /// which runs once the app state is released.
+    edit_swatch: Option<(usize, ColorSlot)>,
     /// Alt went down and nothing has happened since: its release gives the
     /// bar the focus.
     alt_tap: bool,
@@ -339,6 +349,10 @@ impl App {
             scale: 1,
             fonts: uitext::fonts(96),
             menus: Menus::default(),
+            bitmap: None,
+            fullscreen: false,
+            last_swatch: None,
+            edit_swatch: None,
             popups: menu::Popups::default(),
             alt_tap: false,
             menu_press: None,
@@ -379,20 +393,26 @@ impl App {
         let dpi = dpi_for(scale);
         self.scale = scale_for(dpi);
         self.fonts = uitext::fonts(dpi);
+        self.size = (w, h);
+        self.screen.resize(w as usize * h as usize, 0);
+        if let Some(b) = &mut self.bitmap {
+            b.resize((w, h));
+            return self.damage_all();
+        }
         let font = self.fonts.normal;
         self.menus.set_metrics(self.scale, self.fonts.line, &|t| uitext::measure(font, t, true).0);
         self.view.set_pad(4 * self.scale);
         self.view.ui_scale = self.scale;
-        self.size = (w, h);
-        self.screen.resize(w as usize * h as usize, 0);
-        let all = rc(0, 0, w, h);
-        self.geometry = Geometry::new(all, self.scale, maximized, all, false);
+        self.geometry.maximized = maximized;
         self.frame_buf.reserve(w, h);
         self.layout_parts();
     }
 
     /// Lays out the chrome in the frame's client area.
     fn layout_parts(&mut self) {
+        let all = rc(0, 0, self.size.0, self.size.1);
+        // Fullscreen has no frame and no caption.
+        self.geometry = Geometry::new(all, self.scale, self.geometry.maximized, all, self.parts.fullscreen);
         let main = self.geometry.client;
         let (w, h) = (main.right - main.left, main.bottom - main.top);
         self.rects.main = main;
@@ -443,6 +463,13 @@ impl App {
     fn paint(&mut self) -> Vec<RECT> {
         self.refresh_status();
         let dirty = std::mem::take(&mut self.damage);
+        if let Some(b) = &self.bitmap {
+            if dirty.is_empty() {
+                return dirty;
+            }
+            b.paint(&self.editor, &mut self.screen, self.size.0 as usize);
+            return vec![rc(0, 0, self.size.0, self.size.1)];
+        }
         let Rects { main, area, view } = self.rects;
         let theme = self.theme.theme();
         let (size, s) = (self.size, self.scale);
@@ -662,9 +689,10 @@ impl App {
             _ => None,
         };
         let g = self.geometry;
+        let full = self.parts.fullscreen;
         match *e {
             Event::Button { button, down: true, clicks, x, y, .. } => {
-                let ht = g.hit(x, y, false);
+                let ht = g.hit(x, y, full);
                 if self.pressed.is_some() {
                     return Action::Taken;
                 }
@@ -687,7 +715,7 @@ impl App {
             Event::Button { button: MouseButton::Left, down: false, x, y, .. } => {
                 let Some((b, _)) = self.pressed.take() else { return Action::Pass };
                 self.damage_caption();
-                match button_of(g.hit(x, y, false)) {
+                match button_of(g.hit(x, y, full)) {
                     Some(over) if over == b => match b {
                         frame::Button::Minimize => Action::Minimize,
                         frame::Button::Maximize => Action::Maximize,
@@ -699,7 +727,7 @@ impl App {
             Event::Move { buttons, x, y, .. } => {
                 let Some((b, over)) = self.pressed else { return Action::Pass };
                 // Without the button the release went elsewhere.
-                let now = button_of(g.hit(x, y, false)) == Some(b);
+                let now = button_of(g.hit(x, y, full)) == Some(b);
                 self.pressed = buttons.left.then_some((b, now));
                 if over != now || !buttons.left {
                     self.damage_caption();
@@ -756,8 +784,8 @@ impl App {
         }
         match *e {
             Event::Move { x, y, buttons, mods, time } => self.pointer_moved((x, y), buttons, mods, time),
-            Event::Button { button, down: true, x, y, mods, time, .. } => {
-                self.button_down(button, (x, y), mods, time);
+            Event::Button { button, down: true, clicks, x, y, mods, time } => {
+                self.button_down(button, clicks, (x, y), mods, time);
             }
             Event::Button { button, down: false, x, y, mods, time, .. } => {
                 self.button_up(button, (x, y), mods, time);
@@ -848,7 +876,7 @@ impl App {
         }
     }
 
-    fn button_down(&mut self, button: MouseButton, at: (i32, i32), mods: Mods, time: Duration) {
+    fn button_down(&mut self, button: MouseButton, clicks: u8, at: (i32, i32), mods: Mods, time: Duration) {
         if let Some(hold) = self.hold {
             // A second button cancels what the first began, as in Paint.
             if matches!(hold, Hold::Canvas(_)) {
@@ -868,7 +896,7 @@ impl App {
                 self.scroll_press(at);
             }
         } else if button != MouseButton::Middle {
-            self.chrome_press(button, at, mods.ctrl);
+            self.chrome_press(button, clicks, at, mods.ctrl);
         }
     }
 
@@ -1001,7 +1029,7 @@ impl App {
         hit
     }
 
-    fn chrome_press(&mut self, button: MouseButton, at: (i32, i32), ctrl: bool) {
+    fn chrome_press(&mut self, button: MouseButton, clicks: u8, at: (i32, i32), ctrl: bool) {
         let right = button == MouseButton::Right;
         let mut hold = Hold::Chrome(button, false);
         match self.chrome_hit(at) {
@@ -1010,9 +1038,24 @@ impl App {
                 self.choose_option(i);
             }
             Hit::Swatch(i) => {
-                let b = if right { Button::Right } else { Button::Left };
-                let r = self.editor.pick_swatch(i, b, ctrl);
-                self.apply(&r);
+                // A double click: the same swatch and button again. The
+                // system's count alone would take a neighbouring swatch for
+                // the same place. Its first press chose the colour already,
+                // and Edit Colors waits while a file is read or written.
+                if clicks >= 2 && self.last_swatch == Some((i, right)) && !files::busy() {
+                    self.last_swatch = None;
+                    let slot = match (ctrl, right) {
+                        (true, _) => ColorSlot::Ternary,
+                        (false, false) => ColorSlot::Primary,
+                        (false, true) => ColorSlot::Secondary,
+                    };
+                    self.edit_swatch = Some((i, slot));
+                } else {
+                    self.last_swatch = Some((i, right));
+                    let b = if right { Button::Right } else { Button::Left };
+                    let r = self.editor.pick_swatch(i, b, ctrl);
+                    self.apply(&r);
+                }
             }
             Hit::Alpha(k) => {
                 hold = Hold::Alpha(button, k);
@@ -1164,6 +1207,10 @@ impl App {
 
     /// The shape the pointer should have, and the scale it is drawn at.
     fn wanted_pointer(&self) -> (Shape, i32) {
+        if let Some(b) = &self.bitmap {
+            let shape = if b.panning() { Shape::Pan } else { Shape::Tool(Cursor::Arrow) };
+            return (shape, self.scale);
+        }
         let tool = (self.hold.is_none() && !self.menus.active).then(panel::tool_pointer).flatten();
         let shape = if files::busy() {
             Shape::Busy
@@ -1182,13 +1229,21 @@ impl App {
     /// `Some` while a text box is open, with the caret's rectangle in window
     /// pixels, where an input method puts its window.
     fn wanted_text_input(&self) -> Option<Option<RECT>> {
+        // Fullscreen Image takes no text.
+        if self.bitmap.is_some() {
+            return None;
+        }
         // Not under the menus, whose keys an input method must not eat.
         if !self.menus.active
             && let Some(caret) = panel::tool_caret()
         {
             return Some(caret);
         }
-        (self.editor.has_text_box() && !self.menus.active).then(|| {
+        // On already while the Text tool drags a box out: the keys typed right
+        // after the release may be read with it, and bring text only if the
+        // system was asked for it before.
+        let dragging = matches!(self.hold, Some(Hold::Canvas(_))) && self.editor.tool() == ToolId::Text;
+        ((self.editor.has_text_box() || dragging) && !self.menus.active).then(|| {
             self.editor.text_caret().map(|(caret, _)| {
                 let s = self.view.image_rect_on_screen(caret);
                 offset(rc(s.x, s.y, s.right(), s.bottom()), self.rects.view.left, self.rects.view.top)
@@ -1529,13 +1584,15 @@ impl App {
             textbox: self.editor.has_text_box(),
             menus: self.menus.active,
             title: &self.title,
+            fullscreen: self.parts.fullscreen,
+            bitmap: self.bitmap.as_ref().map(|b| (b.view.zoom_pct, b.view.scroll_x, b.view.scroll_y)),
         })
     }
 }
 
 /// Adds `add` to what is left over in `rest` and takes the whole steps out.
 /// What was left of the other direction is dropped.
-fn whole(rest: &mut f32, add: f32) -> i32 {
+pub(crate) fn whole(rest: &mut f32, add: f32) -> i32 {
     if *rest * add < 0.0 {
         *rest = 0.0;
     }
@@ -1577,12 +1634,21 @@ fn sync() {
         a.sync_popups();
         // Under the menus the system takes no press for itself: one on the
         // caption closes them, as under the Win32 program's capture.
-        HIT.set((!a.menus.active).then_some(a.geometry));
+        // Nor in fullscreen, where the window is not moved or resized.
+        HIT.set((!a.menus.active && !a.parts.fullscreen && a.bitmap.is_none()).then_some(a.geometry));
     });
+    let under_dialog = !panel::open_panels().is_empty();
     let Some((pointer, text)) = with_app(|a| {
         let p = a.wanted_pointer();
         let t = a.wanted_text_input();
-        let pointer = (a.shown_pointer.replace(p) != Some(p)).then_some(p);
+        // Under a dialog the pointer is the dialog's, and is given again once
+        // it has closed.
+        let pointer = if under_dialog {
+            a.shown_pointer = None;
+            None
+        } else {
+            (a.shown_pointer.replace(p) != Some(p)).then_some(p)
+        };
         let text = (std::mem::replace(&mut a.shown_text, t) != t).then_some(t);
         (pointer, text)
     }) else {
@@ -1606,6 +1672,10 @@ fn hit(x: i32, y: i32) -> u32 {
 /// Lays out for the window's size, scale and state as they are now.
 fn relayout() {
     let (w, h) = window::size();
+    // No window, as in the tests: nothing to follow.
+    if (w, h) == (0, 0) {
+        return;
+    }
     let (scale, maximized) = (window::scale(), window::is_maximized());
     with_app(|a| {
         a.resize(w, h, scale, maximized);
@@ -1622,9 +1692,10 @@ fn flush() {
     let stroking = with_app(|a| matches!(a.hold, Some(Hold::Canvas(_)))) == Some(true);
     let tools = panel::render_tools(stroking);
     with_app(|a| tools.into_iter().for_each(|r| a.damage(r)));
+    follow_fullscreen(window::is_fullscreen());
     // Maximising need not change the size, but changes the frame.
     let maximized = window::is_maximized();
-    if with_app(|a| a.geometry.maximized != maximized) == Some(true) {
+    if with_app(|a| a.bitmap.is_none() && a.geometry.maximized != maximized) == Some(true) {
         relayout();
     }
     sync();
@@ -1634,6 +1705,19 @@ fn flush() {
         }
         let dirty = a.paint();
         window::present(&a.screen, a.size.0, a.size.1, &dirty);
+    });
+}
+
+/// Takes up what the system has done with fullscreen: it may leave it, or
+/// enter it, by itself. Only a change counts, since the window may be told of
+/// the program's own request after the program looks. Fullscreen Image covers
+/// the window in its own way.
+fn follow_fullscreen(full: bool) {
+    with_app(|a| {
+        if a.bitmap.is_none() && std::mem::replace(&mut a.fullscreen, full) != full && a.parts.fullscreen != full {
+            a.parts.fullscreen = full;
+            a.layout_parts();
+        }
     });
 }
 
@@ -1652,7 +1736,10 @@ fn event(e: Event) {
         }
         // While the menus are active the frame's buttons are not pressed.
         _ => {
-            match with_app(|a| if a.menus.active { Action::Pass } else { a.frame_event(&e) }).unwrap_or(Action::Pass) {
+            let framed = |a: &mut App| {
+                if a.menus.active || a.bitmap.is_some() { Action::Pass } else { a.frame_event(&e) }
+            };
+            match with_app(framed).unwrap_or(Action::Pass) {
                 Action::Pass => input(&e),
                 Action::Taken => {}
                 Action::Minimize => window::minimize(),
@@ -1668,6 +1755,7 @@ fn event(e: Event) {
 /// input. A held stroke is dropped, then `files::exit` asks and saves; it
 /// waits for a file operation and does nothing under a system window.
 fn close() {
+    leave_bitmap();
     close_menus();
     with_app(App::lose_hold);
     files::exit();
@@ -1675,12 +1763,115 @@ fn close() {
 
 /// The mouse and the keyboard, past the frame.
 fn input(e: &Event) {
-    if !tool_input(e)
-        && let Some(c) = with_app(|a| a.input(e)).flatten()
-    {
-        run_command(c);
+    if with_app(|a| a.bitmap.is_some()) == Some(true) {
+        bitmap_input(e);
+    } else if !tool_input(e) {
+        let command = with_app(|a| a.input(e)).flatten();
+        if let Some((i, slot)) = with_app(|a| a.edit_swatch.take()).flatten() {
+            edit_swatch(i, slot);
+        }
+        if let Some(c) = command {
+            run_command(c);
+        }
     }
     compress_history();
+}
+
+/// An event while Fullscreen Image shows: all of it is the picture's.
+fn bitmap_input(e: &Event) {
+    let close = with_app(|a| {
+        let b = a.bitmap.as_mut()?;
+        let was = (b.view.zoom_pct, b.view.scroll_x, b.view.scroll_y);
+        let close = b.event(e, a.scale);
+        if was != (b.view.zoom_pct, b.view.scroll_x, b.view.scroll_y) {
+            a.damage_all();
+        }
+        Some(close)
+    });
+    if close.flatten() == Some(true) {
+        leave_bitmap();
+    }
+}
+
+/// View > Fullscreen Image: the picture alone over the whole screen. The tool
+/// windows are neither shown nor offered events until it is left.
+fn view_bitmap() {
+    panel::give_back_focus();
+    with_app(|a| {
+        a.lose_hold();
+        a.space = false;
+        a.alt_tap = false;
+        let (w, h) = (a.editor.doc().width(), a.editor.doc().height());
+        let background = a.theme.theme().background;
+        a.bitmap = Some(screen::Bitmap::new((w as i32, h as i32), a.size, background));
+        a.damage_all();
+    });
+    // After the mode is set, so that the new size does not lay out what it
+    // covers.
+    window::set_fullscreen(true);
+}
+
+/// Back to what was there before.
+fn leave_bitmap() {
+    let Some(full) = with_app(|a| a.bitmap.take().map(|_| a.parts.fullscreen)).flatten() else { return };
+    if !full {
+        window::set_fullscreen(false);
+    }
+    with_app(App::damage_all);
+    relayout();
+}
+
+/// A double click on swatch `i`: Edit Colors on it, and OK sets it and the
+/// slot the press chooses, as jspaint's colour box does (`$ColorBox.js`).
+fn edit_swatch(i: usize, slot: ColorSlot) {
+    // The dialog gets the release of the press that is still held.
+    with_app(App::lose_hold);
+    let Some(initial) = with_editor(|ed, _| ed.palette().get(i).map(|s| s.color())).flatten() else { return };
+    if let Some(c) = dialogs::edit_colors(window::MAIN, initial) {
+        editor_do(|ed, _| ed.edit_color(i, slot, c));
+    }
+}
+
+/// The commands that ask in a dialog.
+fn dialog_command(c: Command) {
+    // As the Win32 program's dialogs took the capture, and the stroke with it.
+    with_app(App::lose_hold);
+    let owner = window::MAIN;
+    match c {
+        Command::ZoomCustom => {
+            let current = with_app(|a| a.view.zoom_pct).unwrap_or(100);
+            if let Some(p) = dialogs::custom_zoom(owner, current) {
+                set_zoom(p);
+            }
+        }
+        Command::FlipRotate => {
+            if let Some(op) = dialogs::flip_rotate(owner) {
+                editor_do(|ed, _| ed.flip_rotate(op));
+            }
+        }
+        Command::StretchSkew => {
+            if let Some(s) = dialogs::stretch_skew(owner) {
+                editor_do(|ed, _| ed.stretch_skew(s));
+            }
+        }
+        Command::Attributes => {
+            let Some(current) = with_editor(|ed, _| ed.attributes()) else { return };
+            if let Some(a) = dialogs::attributes(owner, current) {
+                editor_do(|ed, _| ed.set_attributes(a));
+                if with_editor(|ed, _| ed.needs_monochrome_conversion()) == Some(true) {
+                    dialogs::black_and_white(owner);
+                }
+            }
+        }
+        Command::EditColors => {
+            let Some(initial) = with_editor(|ed, _| ed.colors().primary.color()) else { return };
+            if let Some(c) = dialogs::edit_colors(owner, initial) {
+                editor_do(|ed, _| ed.edit_color(ed.edited_swatch(), ColorSlot::Primary, c));
+            }
+        }
+        Command::About => dialogs::about(owner),
+        _ => {}
+    }
 }
 
 /// Offers an event to the tool windows, which lie over the program: not while
@@ -1749,6 +1940,20 @@ fn run_timers(now: Instant) {
     compress_history();
 }
 
+/// What a dialog's loop leaves to this one, after each of its steps: menus and
+/// held presses give way to it, the timers go on, and a test's lines are
+/// answered. Returns when the timers are next due.
+fn dialog_step() -> Option<Instant> {
+    close_menus();
+    with_app(App::lose_hold);
+    run_timers(Instant::now());
+    flush();
+    while with_app(|a| a.quit) == Some(false) && answer_line() {
+        flush();
+    }
+    with_app(|a| a.timers.earliest()).flatten()
+}
+
 /// Closes the window however [`run`] is left, after writing the timing log.
 struct Closer(Option<std::path::PathBuf>);
 
@@ -1779,6 +1984,7 @@ pub(crate) fn run(args: Args, settings: Settings, editor: Editor) -> Result<(), 
     jobs::set_waker(window::wake);
     window::set_hit_test(hit);
     window::set_idle(idle);
+    panel::set_step(dialog_step);
     let exit_after_first_frame = args.exit_after_first_frame;
     let mut app = App::new(args, &settings, editor);
     if !settings.color_box_placed {
@@ -1814,8 +2020,8 @@ pub(crate) fn run(args: Args, settings: Settings, editor: Editor) -> Result<(), 
         let Some((false, until)) = with_app(|a| (a.quit, a.timers.earliest())) else { break };
         let until = until.into_iter().chain(panel::tool_blink()).min();
         for (window, e) in window::wait(until) {
-            // Nothing opens dialogs yet: the other windows are menus and
-            // the tool windows' lists.
+            // A dialog runs a loop of its own, so the other windows here are
+            // menus and the tool windows' lists.
             if window == window::MAIN {
                 event(e);
             } else if !panel::tool_popup(window, &e) {
@@ -1830,17 +2036,29 @@ pub(crate) fn run(args: Args, settings: Settings, editor: Editor) -> Result<(), 
 
 // ---- A test's lines (`testing`).
 
-/// Handles the oldest line waiting; false when there is none.
+/// Handles the oldest line waiting; false when there is none, or it must wait
+/// for the dialog to close.
 fn answer_line() -> bool {
     let Some(input) = testing::take() else { return false };
+    let under_dialog = !panel::open_panels().is_empty();
     let testing::Input::Line(line) = input else {
+        // A request to close is ignored under a dialog, so the end waits.
+        if under_dialog {
+            testing::put_back(input);
+            return false;
+        }
         close();
         return true;
     };
     match testing::parse(&line) {
-        Ok(testing::Verb::Layout) => testing::reply(&with_app(|a| a.layout_line()).unwrap_or_default()),
+        // The dialogs and tool windows are read with the app state free.
+        Ok(testing::Verb::Layout) => {
+            testing::reply(&testing::add_panels(with_app(|a| a.layout_line()).unwrap_or_default()));
+        }
         Ok(testing::Verb::State) => testing::reply(&with_app(|a| a.state_line()).unwrap_or_default()),
         Ok(testing::Verb::Files(line)) => match files::test_command(line) {
+            // It would open over the dialog, or change the picture under it.
+            Some(Some(_)) if under_dialog => testing::reply("error dialog"),
             Some(command) => {
                 // Before the command, which may end the program.
                 testing::reply("ok");
@@ -1930,6 +2148,7 @@ fn zoom_step(steps: i32) {
 /// The document was replaced (File > New, Open): 100%, unscrolled, and
 /// the title names it.
 pub(crate) fn document_replaced() {
+    leave_bitmap();
     with_app(|a| {
         a.view.image_w = a.editor.doc().width() as i32;
         a.view.image_h = a.editor.doc().height() as i32;
@@ -1976,10 +2195,15 @@ pub(crate) fn parts() -> Parts {
 
 /// Shows or hides parts of the window and lays it out again.
 pub(crate) fn set_parts(p: Parts) {
-    with_app(|a| {
+    let was = with_app(|a| {
+        let was = a.parts.fullscreen;
         a.parts = p;
         a.layout_parts();
+        was
     });
+    if was.is_some_and(|was| was != p.fullscreen) {
+        window::set_fullscreen(p.fullscreen);
+    }
 }
 
 /// The colour of a blank picture: the theme's (white, black, pure red)
@@ -2020,6 +2244,7 @@ pub(crate) fn set_theme(id: ThemeId) {
 
 /// Runs a menu command, from the menu bar, a shortcut or a button.
 pub(crate) fn run_command(c: Command) {
+    leave_bitmap();
     close_menus();
     if files::busy() && !files::allowed_while_busy(c) {
         return;
@@ -2077,18 +2302,17 @@ pub(crate) fn run_command(c: Command) {
         }
         Command::RotateLeft => editor_do(|ed, _| ed.flip_rotate(FlipRotate::Rotate(Turn::Ccw90))),
         Command::RotateRight => editor_do(|ed, _| ed.flip_rotate(FlipRotate::Rotate(Turn::Cw90))),
-        // Not there yet. Milestone 4: dialogs, fullscreen and
-        // View Bitmap. Milestone 5: the clipboard, Copy To, Paste From, Get
-        // and Save Colors, and the entries in Windows' Explorer.
-        Command::ViewBitmap
-        | Command::Fullscreen
-        | Command::ZoomCustom
+        Command::ViewBitmap => view_bitmap(),
+        Command::Fullscreen => set_parts(Parts { fullscreen: !parts().fullscreen, ..parts() }),
+        Command::ZoomCustom
         | Command::FlipRotate
         | Command::StretchSkew
         | Command::Attributes
         | Command::EditColors
-        | Command::About
-        | Command::Cut
+        | Command::About => dialog_command(c),
+        // Not there yet. Milestone 5: the clipboard, Copy To, Paste From, Get
+        // and Save Colors, and the entries in Windows' Explorer.
+        Command::Cut
         | Command::Copy
         | Command::Paste
         | Command::CopyTo
@@ -3009,5 +3233,98 @@ mod tests {
         assert_eq!((w, h), (100 * 8, 80 * 8));
         // Zoomed in, both scroll bars show.
         assert!(line.contains("\"hscroll\":{\"less\":[") && line.contains("\"vscroll\":{\"less\":["));
+    }
+
+    /// A press and release on swatch `i`, the system's `clicks`th in a row.
+    fn swatch(a: &mut App, i: usize, mouse: MouseButton, clicks: u8, ctrl: bool) -> Option<(usize, ColorSlot)> {
+        let (x, y) = chrome_at(a, a.layout.swatch(i));
+        let mods = Mods { ctrl, ..Default::default() };
+        for down in [true, false] {
+            a.input(&Event::Button { button: mouse, down, clicks, x, y, mods, time: Duration::ZERO });
+        }
+        a.edit_swatch.take()
+    }
+
+    #[test]
+    fn a_swatch_s_double_click_asks_for_that_slot() {
+        let mut a = shown(100);
+        for (mouse, ctrl, slot) in [
+            (MouseButton::Left, false, ColorSlot::Primary),
+            (MouseButton::Right, false, ColorSlot::Secondary),
+            (MouseButton::Left, true, ColorSlot::Ternary),
+        ] {
+            assert_eq!(swatch(&mut a, 3, mouse, 1, ctrl), None);
+            assert_eq!(swatch(&mut a, 3, mouse, 2, ctrl), Some((3, slot)));
+            // The third click is a first one again, the fourth a double.
+            assert_eq!(swatch(&mut a, 3, mouse, 3, ctrl), None);
+            assert_eq!(swatch(&mut a, 3, mouse, 4, ctrl), Some((3, slot)));
+        }
+    }
+
+    #[test]
+    fn two_swatches_or_two_buttons_ask_for_nothing() {
+        let mut a = shown(100);
+        // The system counts a neighbouring swatch as the same place.
+        assert_eq!(swatch(&mut a, 3, MouseButton::Left, 1, false), None);
+        assert_eq!(swatch(&mut a, 4, MouseButton::Left, 2, false), None);
+        assert_eq!(swatch(&mut a, 3, MouseButton::Left, 3, false), None);
+        assert_eq!(swatch(&mut a, 3, MouseButton::Right, 2, false), None);
+    }
+
+    #[test]
+    fn fullscreen_image_takes_all_input_from_the_editor_and_the_tool_windows() {
+        let mut a = shown(800);
+        a.parts.thumbnail = true;
+        put(a);
+        settle();
+        let r = panel::tool_rect("thumbnail").unwrap();
+        let inside = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        let before = with_app(|a| {
+            a.damage_all();
+            a.paint();
+            a.screen.clone()
+        })
+        .unwrap();
+        // A test's `layout` tells of it, beside the tool box's own `tools`.
+        let line = testing::add_panels(with_app(|a| a.layout_line()).unwrap());
+        assert_eq!(line.matches("\"tools\":").count(), 1);
+        assert!(line.contains("\"toolwindows\":[{\"key\":\"thumbnail\""), "{line}");
+        view_bitmap();
+        settle();
+        with_app(|a| {
+            assert_ne!(a.screen, before);
+            assert_eq!(a.wanted_text_input(), None);
+            // Only the desktop colour is where the tool window was.
+            assert_eq!(pixel(a, inside), a.theme.theme().background);
+        });
+        // A stroke's press and drag on the canvas and on the tool window.
+        press((300, 200), true);
+        drag_to(inside);
+        with_app(|a| assert!(a.hold.is_none() && ink(a).is_empty()));
+        press(inside, false);
+        with_app(|a| assert!(a.bitmap.is_none(), "the click leaves it"));
+        settle();
+        with_app(|a| assert_eq!(a.screen, before, "the tool window is back"));
+        view_bitmap();
+        type_key(VK_TAB);
+        with_app(|a| assert!(a.bitmap.is_none(), "a key leaves it"));
+    }
+
+    #[test]
+    fn text_input_is_on_while_the_text_tool_drags_a_box_out() {
+        let mut a = shown(100);
+        let _ = a.editor.select_tool(ToolId::Text);
+        let (from, to) = (at(&a, 5, 5), at(&a, 90, 70));
+        assert_eq!(a.wanted_text_input(), None);
+        button(&mut a, MouseButton::Left, from, true);
+        move_to(&mut a, to, Some(MouseButton::Left));
+        assert!(a.wanted_text_input().is_some());
+        // Its keys go on as before.
+        press_key(&mut a, VK_ESCAPE, true);
+        assert!(!a.editor.has_text_box());
+        let _ = a.editor.select_tool(ToolId::Pencil);
+        button(&mut a, MouseButton::Left, from, false);
+        button(&mut a, MouseButton::Left, from, true);
+        assert_eq!(a.wanted_text_input(), None, "another tool's drag");
     }
 }

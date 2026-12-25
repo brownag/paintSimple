@@ -25,6 +25,7 @@ mod menu;
 mod panel;
 mod paths;
 mod recovery;
+mod screen;
 mod scrollbar;
 mod settings;
 mod shared;

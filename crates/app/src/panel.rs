@@ -2016,7 +2016,7 @@ fn set_clipboard_text(clipboard: &mut String, text: &str) {
 // ---- Windows.
 
 type Shared = Rc<RefCell<Panel>>;
-type Step = fn();
+type Step = fn() -> Option<Instant>;
 
 thread_local! {
     /// The open panels, the frontmost last.
@@ -2047,9 +2047,11 @@ fn dpi() -> u32 {
 }
 
 /// `f` runs after each step of a dialog's loop, once what the step changed is
-/// on the screen and with no panel borrowed: it answers a test's lines. The
-/// loop counts its own events for them (`testing::count`).
-pub fn set_step(f: fn()) {
+/// on the screen and with no panel borrowed: it runs the program's timers and
+/// answers a test's lines, and returns when the timers are next due, which the
+/// loop then waits no longer than. The loop counts its own events for the
+/// test (`testing::count`).
+pub fn set_step(f: Step) {
     STEP.set(Some(f));
 }
 
@@ -2373,8 +2375,9 @@ fn run(id: window::Id, cell: &Shared) {
             window::text_input_to(id, true, now);
             caret = Some(now);
         }
+        let mut due = None;
         if let Some(step) = STEP.get() {
-            step();
+            due = step();
             run_ops(Some(id), cell);
         }
         if cell.borrow().done {
@@ -2384,7 +2387,8 @@ fn run(id: window::Id, cell: &Shared) {
             let p = cell.borrow();
             p.has_focus.then_some(p.blink)
         };
-        for (at, e) in &window::wait_nested(Some(id), blink) {
+        // The program's timers go on under a dialog that has no keyboard too.
+        for (at, e) in &window::wait_nested(Some(id), blink.into_iter().chain(due).min()) {
             testing::count(e);
             dispatch(Some(id), cell, Some(*at), e);
             if cell.borrow().done {
@@ -3478,7 +3482,12 @@ mod tests {
         static SCRIPT: RefCell<VecDeque<Act>> = const { RefCell::new(VecDeque::new()) };
     }
 
-    fn script_step() {
+    thread_local! {
+        /// What `script_step` says the program's timers are next due.
+        static DUE: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    fn script_step() -> Option<Instant> {
         let act = SCRIPT.with(|s| s.borrow().front().copied());
         // Popped only once done: an act that opens a dialog would otherwise
         // run again under it.
@@ -3487,6 +3496,7 @@ mod tests {
         {
             SCRIPT.with(|s| s.borrow_mut().pop_front());
         }
+        DUE.get()
     }
 
     /// SDL's windows, the oldest (the main window) first.
@@ -3645,6 +3655,30 @@ mod tests {
             fields(),
         );
         assert_eq!((got.inner, got.closed_by), (1, IDCANCEL));
+
+        // A dialog without the keyboard has no caret to blink, and still wakes
+        // when a timer is due.
+        let got = run(
+            &[
+                || {
+                    DUE.set(Some(Instant::now() + Duration::from_millis(100)));
+                    lookup(front()).unwrap().borrow_mut().has_focus = false;
+                    true
+                },
+                || {
+                    // Anew each step: the dialog may be told of its focus late.
+                    lookup(front()).unwrap().borrow_mut().has_focus = false;
+                    let due = DUE.get().is_some_and(|at| Instant::now() >= at);
+                    if due {
+                        DUE.set(None);
+                        push_key(SDLK_ESCAPE);
+                    }
+                    due
+                },
+            ],
+            fields(),
+        );
+        assert_eq!(got.closed_by, IDCANCEL);
         window::close();
     }
 
@@ -3740,6 +3774,7 @@ mod tests {
                     *l.borrow_mut() = now;
                 }
             });
+            None
         });
         let big = std::env::var_os("PAINTSIMPLE_PANEL_BIG").is_some();
         let (w, h) = if big { (1600, 1100) } else { (265, 183) };
