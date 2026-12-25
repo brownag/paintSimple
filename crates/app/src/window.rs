@@ -1285,47 +1285,6 @@ pub fn set_idle(f: Idle) {
     IDLE.set(Some(f));
 }
 
-/// Asks with the system's plain box and returns the button's place in
-/// `buttons`; `cancel` if the box is closed or cannot be shown. `default` is
-/// Enter's button and `cancel` Escape's.
-// ponytail: SDL's box blocks (zenity on Wayland, a loop of its own on X11):
-// the window is not repainted while it is up, and GNOME may call the program
-// unresponsive. Milestone 4 replaces it with the program's own box.
-pub fn message_box(text: &str, buttons: &[&str], default: usize, cancel: usize) -> usize {
-    let text = c_string(text);
-    let labels: Vec<CString> = buttons.iter().map(|b| c_string(b)).collect();
-    let data: Vec<SDL_MessageBoxButtonData> = labels
-        .iter()
-        .enumerate()
-        .map(|(i, label)| {
-            let mut flags = SDL_MessageBoxButtonFlags(0);
-            if i == default {
-                flags |= SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT;
-            }
-            if i == cancel {
-                flags |= SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT;
-            }
-            SDL_MessageBoxButtonData { flags, buttonID: i as c_int, text: label.as_ptr() }
-        })
-        .collect();
-    let b = SDL_MessageBoxData {
-        flags: SDL_MESSAGEBOX_BUTTONS_LEFT_TO_RIGHT,
-        window: handle(),
-        title: c"paintSimple".as_ptr(),
-        message: text.as_ptr(),
-        numbuttons: data.len() as c_int,
-        buttons: data.as_ptr(),
-        colorScheme: null(),
-    };
-    let mut pressed = -1;
-    // SAFETY: every pointer in `b` is to a local that lives for the call.
-    if !unsafe { SDL_ShowMessageBox(&b, &mut pressed) } {
-        eprintln!("paintSimple: no message box can be shown: {}", error());
-        return cancel;
-    }
-    usize::try_from(pressed).ok().filter(|&i| i < buttons.len()).unwrap_or(cancel)
-}
-
 /// A file window's `"*.png;*.jpg"` as SDL takes it: `"png;jpg"`, or `"*"`.
 fn sdl_pattern(pattern: &str) -> String {
     let parts: Vec<&str> = pattern.split(';').map(|p| p.trim().trim_start_matches("*.")).collect();

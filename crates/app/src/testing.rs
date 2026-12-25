@@ -7,7 +7,10 @@
 //! `layout` and `state` answer in JSON on one line. Rectangles are
 //! `[x,y,width,height]` in window pixels, zero-sized where a part is hidden.
 //! `layout` lists the menu bar's titles and, for each open menu, its items
-//! (separators left out).
+//! (separators left out). `dialogs` (the front one first) and `toolwindows` list each
+//! window's controls, in that window's own pixels, and its open drop-down list;
+//! a dialog has its `size`, a tool window its `rect` in the main window.
+//! Under a dialog the verbs are answered too, but `command` with `error dialog`.
 //! The counts in `state` let a test wait until all it sent has been handled:
 //! a line is answered only once what came before it has been presented.
 
@@ -19,6 +22,7 @@ use std::sync::Mutex;
 use crate::chrome::{Chooser, Hit, Layout, NORMAL_SIZE, SWATCHES, TOOLS};
 use crate::draw::{offset, rc};
 use crate::frame::Geometry;
+use crate::panel::{self, Form, OpenList};
 use crate::scrollbar::{Bar, Part};
 use crate::sys::{RECT, VK_MENU};
 use crate::window::{self, Event};
@@ -92,6 +96,12 @@ pub fn take() -> Option<Input> {
     QUEUE.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
 }
 
+/// Returns a taken input to the head of the queue, without waking anyone: it
+/// is met again after whatever happens next.
+pub fn put_back(input: Input) {
+    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_front(input);
+}
+
 /// What `line` asks for, or the reply that says why nothing.
 pub fn parse(line: &[u8]) -> Result<Verb<'_>, &'static str> {
     let line = std::str::from_utf8(line).map_err(|_| "error not UTF-8")?.trim_end_matches(['\r', '\n']);
@@ -145,6 +155,10 @@ pub struct State<'a> {
     /// The menus have the mouse and the keyboard.
     pub menus: bool,
     pub title: &'a str,
+    /// Fullscreen Paint.
+    pub fullscreen: bool,
+    /// Fullscreen Image's zoom and scroll, while it shows.
+    pub bitmap: Option<(u32, i32, i32)>,
 }
 
 /// `s` as a JSON string.
@@ -166,7 +180,8 @@ pub fn state_line(s: &State) -> String {
     let pointer = c.pointer.map_or("null".to_string(), |(x, y)| format!("[{x},{y}]"));
     format!(
         "{{\"moves\":{},\"buttons\":{},\"wheels\":{},\"keys\":{},\"chars\":{},\"pointer\":{pointer},\"busy\":{},\
-         \"jobs\":{},\"zoom\":{},\"scroll\":[{},{}],\"image\":[{},{}],\"tool\":{},\"textbox\":{},\"menus\":{},\"title\":{}}}",
+         \"jobs\":{},\"zoom\":{},\"scroll\":[{},{}],\"image\":[{},{}],\"tool\":{},\"textbox\":{},\"menus\":{},\"title\":{},\
+         \"fullscreen\":{},\"bitmap\":{}}}",
         c.moves,
         c.buttons,
         c.wheels,
@@ -183,6 +198,8 @@ pub fn state_line(s: &State) -> String {
         u8::from(s.textbox),
         u8::from(s.menus),
         quoted(s.title),
+        u8::from(s.fullscreen),
+        s.bitmap.map_or("null".to_string(), |(zoom, x, y)| format!("[{zoom},{x},{y}]")),
     )
 }
 
@@ -248,6 +265,8 @@ fn options(l: &Layout, chooser: Chooser) -> Vec<RECT> {
 pub fn layout_line(p: &Places) -> String {
     let (l, g, main) = (p.layout, p.geometry, p.geometry.client);
     let at = |r: RECT| rect(offset(r, main.left, main.top));
+    // Fullscreen has no caption, so no buttons.
+    let caption = |r: RECT| rect(if g.caption.bottom > g.caption.top { r } else { RECT::default() });
     // A part of a box that is hidden or too small is not there.
     let within = |r: RECT, of: RECT| {
         let (left, top) = (r.left.max(of.left), r.top.max(of.top));
@@ -303,12 +322,60 @@ pub fn layout_line(p: &Places) -> String {
         list((0..2).map(|k| color(l.alpha_bar(k)))),
         bar(p.bars[0]),
         bar(p.bars[1]),
-        rect(g.minimize),
-        rect(g.maximize),
-        rect(g.close),
+        caption(g.minimize),
+        caption(g.maximize),
+        caption(g.close),
         list(p.titles.iter().map(|&r| at(r))),
         list(p.popups.iter().map(|rows| list(rows.iter().map(row)))),
     )
+}
+
+/// One window's controls, and its open drop-down list.
+fn panel_fields(form: &Form, open: Option<OpenList>) -> String {
+    let controls = list_of_controls(form);
+    let open = open.map_or("null".to_string(), |l| {
+        let rows = l.rows.iter().map(|(label, r, highlighted)| {
+            format!("{{\"label\":{},\"rect\":{},\"highlighted\":{}}}", quoted(label), rect(*r), u8::from(*highlighted))
+        });
+        format!("{{\"rect\":{},\"rows\":{}}}", rect(l.rect), list(rows))
+    });
+    format!("\"controls\":{controls},\"list\":{open}")
+}
+
+fn list_of_controls(form: &Form) -> String {
+    list(form.controls.iter().enumerate().map(|(i, c)| {
+        format!(
+            "{{\"id\":{},\"rect\":{},\"text\":{},\"checked\":{},\"enabled\":{},\"focus\":{}}}",
+            c.id,
+            rect(form.rect(i)),
+            quoted(&c.shown_text()),
+            u8::from(c.is_checked()),
+            u8::from(c.enabled),
+            u8::from(form.focus == Some(i))
+        )
+    }))
+}
+
+/// `layout` with the open dialogs and tool windows. Call it with the app state
+/// free: reading a window draws it again.
+pub fn add_panels(mut layout: String) -> String {
+    let dialogs = panel::open_panels().into_iter().filter_map(|id| {
+        let open = panel::open_list(id);
+        let (w, h) = window::size_of(id);
+        let fields = panel::with_form(id, |f| panel_fields(f, open))?;
+        Some(format!("{{\"size\":[{w},{h}],{fields}}}"))
+    });
+    let dialogs = list(dialogs);
+    let tools = panel::tool_windows().into_iter().filter_map(|key| {
+        let (r, open) = (panel::tool_rect(key)?, panel::tool_list(key));
+        let fields = panel::with_tool_form(key, |f| panel_fields(f, open))?;
+        Some(format!("{{\"key\":{},\"rect\":{},{fields}}}", quoted(key), rect(r)))
+    });
+    let tools = list(tools);
+    if layout.pop() == Some('}') {
+        layout.push_str(&format!(",\"dialogs\":{dialogs},\"toolwindows\":{tools}}}"));
+    }
+    layout
 }
 
 #[cfg(test)]
@@ -318,6 +385,7 @@ mod tests {
     use paint_core::Mods;
 
     use super::*;
+    use crate::panel::Control;
 
     #[test]
     fn every_line_is_a_verb_or_says_why_not() {
@@ -358,12 +426,33 @@ mod tests {
             textbox: false,
             menus: false,
             title: "a \"b\" \\\n é",
+            fullscreen: false,
+            bitmap: None,
         });
         assert_eq!(
             line,
             "{\"moves\":1,\"buttons\":0,\"wheels\":0,\"keys\":0,\"chars\":2,\"pointer\":[3,4],\"busy\":1,\
              \"jobs\":2,\"zoom\":100,\"scroll\":[5,6],\"image\":[7,8],\"tool\":9,\"textbox\":0,\"menus\":0,\
-             \"title\":\"a \\\"b\\\" \\\\\\u000a é\"}"
+             \"title\":\"a \\\"b\\\" \\\\\\u000a é\",\"fullscreen\":0,\"bitmap\":null}"
         );
+    }
+
+    #[test]
+    fn a_window_s_controls_and_list_are_told_as_they_are() {
+        let mut off = Control::button(2, "No", (5, 30, 20, 10)).disabled();
+        off.no_focus = true;
+        let mut form = Form::new(vec![Control::radio(1, "&Yes", (5, 5, 40, 14), 1, true), off], 1);
+        form.focus = Some(0);
+        let open = OpenList { rect: rc(1, 2, 3, 4), rows: vec![("a".into(), rc(1, 2, 3, 3), true)] };
+        let [first, second] = [0, 1].map(|i| rect(form.rect(i)));
+        assert_eq!(
+            panel_fields(&form, Some(open)),
+            format!(
+                "\"controls\":[{{\"id\":1,\"rect\":{first},\"text\":\"&Yes\",\"checked\":1,\"enabled\":1,\"focus\":1}},\
+                 {{\"id\":2,\"rect\":{second},\"text\":\"No\",\"checked\":0,\"enabled\":0,\"focus\":0}}],\
+                 \"list\":{{\"rect\":[1,2,2,2],\"rows\":[{{\"label\":\"a\",\"rect\":[1,2,2,1],\"highlighted\":1}}]}}"
+            )
+        );
+        assert!(panel_fields(&form, None).ends_with("\"list\":null"));
     }
 }
