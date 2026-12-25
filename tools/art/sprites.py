@@ -505,6 +505,98 @@ def program_icon(size):
     return c
 
 
+# --- Message-box icons, 32 x 32 ----------------------------------------------
+
+def message_body(mask, fill, lit, dark):
+    """What the four icons share: `mask` with a black outline, lit from the
+    top left, over a grey shadow 2 pixels down and right, which also keeps
+    the outline visible on the dark themes' dialogs."""
+    c = Canvas(32, 32)
+    c.paint({(x + 2, y + 2) for x, y in mask}, "d")
+    inner = {(x, y) for x, y in mask if all((x + dx, y + dy) in mask for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)))}
+
+    def shade(x, y):
+        up = (x - 2, y) not in inner or (x, y - 2) not in inner
+        down = (x + 2, y) not in inner or (x, y + 2) not in inner
+        if up and not down:
+            return lit
+        if down and not up:
+            return dark
+        return fill
+
+    c.paint(mask, shade, outline="k")
+    # A lit or shaded pixel with none like it around is noise.
+    for x, y in mask:
+        p = c.get(x, y)
+        if p in (lit, dark) and p != fill:
+            if sum(c.get(x + dx, y + dy) == p for dx in (-1, 0, 1) for dy in (-1, 0, 1)) == 1:
+                c.set(x, y, fill)
+    return c
+
+
+def message_question():
+    """A speech balloon asking."""
+    balloon = ellipse(15, 13.5, 14, 12.5) | polygon([(7, 21), (7, 29), (15, 25)])
+    c = message_body(balloon, "w", "w", "g")
+    c.grid([
+        "..bbbbbb..",
+        ".bbbbbbbb.",
+        "bbb....bbb",
+        "bbb....bbb",
+        ".......bbb",
+        "......bbb.",
+        ".....bbb..",
+        "....bbb...",
+        "....bbb...",
+        "..........",
+        "....bbb...",
+        "....bbb...",
+        "....bbb...",
+    ], 10, 7)
+    return c
+
+
+def message_warning():
+    """A yellow triangle with an exclamation mark."""
+    triangle = polygon([(14, 1), (15, 1), (28, 27), (28, 28), (27, 29), (2, 29), (1, 28), (1, 27)])
+    c = message_body(triangle, "y", "w", "o")
+    c.paint(rect(13, 10, 16, 16) | rect(14, 17, 15, 20) | rect(13, 23, 16, 26), "k")
+    return c
+
+
+def message_error():
+    """A red octagon with a cross."""
+    octagon = polygon([(9, 1), (20, 1), (28, 9), (28, 20), (20, 28), (9, 28), (1, 20), (1, 9)])
+    c = message_body(octagon, "r", "P", "m")
+    for i in range(14):
+        for x in range(7 + i, 11 + i):
+            if 8 <= x <= 21:
+                c.set(x, 8 + i, "w")
+                c.set(29 - x, 8 + i, "w")
+    return c
+
+
+def message_information():
+    """A blue disc with a lower-case i."""
+    c = message_body(ellipse(15, 15, 14, 14), "b", "c", "n")
+    c.grid([
+        "..www.",
+        "..www.",
+        "..www.",
+        "......",
+        "wwww..",
+        "wwww..",
+        "..ww..",
+        "..ww..",
+        "..ww..",
+        "..ww..",
+        "..ww..",
+        "wwwwww",
+        "wwwwww",
+    ], 12, 8)
+    return c
+
+
 # --- Cursors, 32 x 32 --------------------------------------------------------
 
 def cross(dotted=False):
@@ -623,6 +715,8 @@ def build(out):
         transform(kind).image().save(os.path.join(out, "transforms", kind + ".png"))
     program_icon(16).image().save(os.path.join(out, "icon-16.png"))
     program_icon(32).image().save(os.path.join(out, "icon-32.png"))
+    for f in (message_question, message_warning, message_error, message_information):
+        f().image().save(os.path.join(out, f.__name__.replace("_", "-") + ".png"))
     for name, (_, draw) in CURSORS.items():
         draw().image().save(os.path.join(out, "cursors", name + ".png"))
 

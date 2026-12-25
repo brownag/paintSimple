@@ -32,6 +32,10 @@ py -3 crates/app/assets/convert.py
 | `art/cursors/airbrush.png` | as above | Cursor: Airbrush |
 | `art/icon-16.png` | `program_icon(16)` | Title bar icon, taskbar's small icon |
 | `art/icon-32.png` | `program_icon(32)` | Taskbar's large icon, About box |
+| `art/message-question.png` | `message_question` | Message boxes: question |
+| `art/message-warning.png` | `message_warning` | Message boxes: warning |
+| `art/message-error.png` | `message_error` | Message boxes: error |
+| `art/message-information.png` | `message_information` | Message boxes: information |
 | `art/text-tools.png` | `text_tools` | Fonts toolbar: Bold, Italic, Underline |
 | `art/transforms/stretch-x.png` | `transform` | Stretch and Skew dialog |
 | `art/transforms/stretch-y.png` | as above | Stretch and Skew dialog |

@@ -83,6 +83,11 @@ pub fn transparency(icons: Icons) -> &'static Sprite {
 /// The program's icon, 16 x 16 and 32 x 32.
 pub static ICON_16: Sprite = sprite!("icon-16");
 pub static ICON_32: Sprite = sprite!("icon-32");
+/// The message boxes' icons, 32 x 32 each.
+pub static ICON_QUESTION: Sprite = sprite!("message-question");
+pub static ICON_WARNING: Sprite = sprite!("message-warning");
+pub static ICON_ERROR: Sprite = sprite!("message-error");
+pub static ICON_INFORMATION: Sprite = sprite!("message-information");
 /// The Fonts toolbar's Bold, Italic and Underline pictures, 16 x 15
 /// each, left to right.
 pub static TEXT_TOOLS: Sprite = sprite!("text-tools");
@@ -118,6 +123,9 @@ mod tests {
         assert_eq!((ICON_16.w, ICON_16.h), (16, 16));
         assert_eq!((ICON_32.w, ICON_32.h), (32, 32));
         assert_eq!((TEXT_TOOLS.w, TEXT_TOOLS.h), (48, 15));
+        for c in [&ICON_QUESTION, &ICON_WARNING, &ICON_ERROR, &ICON_INFORMATION] {
+            assert_eq!((c.w, c.h), (32, 32));
+        }
         for c in [&STRETCH_X, &STRETCH_Y, &SKEW_X, &SKEW_Y] {
             assert_eq!((c.w, c.h), (32, 32));
         }
