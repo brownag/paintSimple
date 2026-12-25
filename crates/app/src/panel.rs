@@ -3456,6 +3456,8 @@ mod tests {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "panel::tests::dialogs_in_a_child", "--ignored", "--nocapture"])
             .env(CHILD, "1")
+            // Its "test result" is not this run's; a panic goes to stderr.
+            .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
         let end = Instant::now() + Duration::from_secs(30);
