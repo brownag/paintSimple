@@ -57,9 +57,9 @@ fn code(k: Key) -> u32 {
 /// Pixels as the editor has them, `0xAARRGGBB`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Picture {
-    width: u32,
-    height: u32,
-    pixels: Vec<u32>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) pixels: Vec<u32>,
 }
 
 impl Picture {
@@ -69,13 +69,13 @@ impl Picture {
         Self { width, height, pixels }
     }
 
-    fn of(doc: &Document) -> Self {
+    pub(crate) fn of(doc: &Document) -> Self {
         Self { width: doc.width(), height: doc.height(), pixels: doc.pixels().to_vec() }
     }
 }
 
 /// Reads a PNG with the `png` crate, not with the program's own codec.
-fn read_png(data: &[u8]) -> Result<Picture, String> {
+pub(crate) fn read_png(data: &[u8]) -> Result<Picture, String> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
@@ -109,7 +109,7 @@ pub(crate) fn write_png(path: &Path, p: &Picture) -> Result<(), String> {
 }
 
 /// How two pictures differ, if they do.
-fn difference(program: &Picture, direct: &Picture) -> Option<String> {
+pub(crate) fn difference(program: &Picture, direct: &Picture) -> Option<String> {
     if (program.width, program.height) != (direct.width, direct.height) {
         return Some(format!(
             "the program's picture is {}x{}, the direct one {}x{}",
@@ -126,7 +126,7 @@ fn difference(program: &Picture, direct: &Picture) -> Option<String> {
 }
 
 /// Keeps both pictures outside the session's folder, which goes away.
-fn keep(label: &str, program: &Picture, direct: &Picture) -> Result<PathBuf, String> {
+pub(crate) fn keep(label: &str, program: &Picture, direct: &Picture) -> Result<PathBuf, String> {
     let dir = std::env::temp_dir().join(format!("paintsimple-driver-failures-{}", std::process::id())).join(label);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     write_png(&dir.join("program.png"), program)?;
@@ -140,7 +140,7 @@ fn keep(label: &str, program: &Picture, direct: &Picture) -> Result<PathBuf, Str
 pub(crate) struct Counts {
     pub(crate) moves: u64,
     pub(crate) buttons: u64,
-    wheels: u64,
+    pub(crate) wheels: u64,
     pub(crate) keys: u64,
     pub(crate) chars: u64,
 }
@@ -159,7 +159,7 @@ pub(crate) struct State {
     pub(crate) counts: Counts,
     pub(crate) idle: bool,
     pub(crate) zoom: u32,
-    scroll: (i32, i32),
+    pub(crate) scroll: (i32, i32),
     pub(crate) image: (i32, i32),
     tool: usize,
     textbox: bool,
@@ -860,7 +860,7 @@ fn press(b: Button) -> Press {
 }
 
 /// The editor as `main.rs` makes it, on `doc`.
-fn editor(doc: Document, new: bool) -> Editor {
+pub(crate) fn editor(doc: Document, new: bool) -> Editor {
     let mut editor = Editor::new(doc, Box::new(crate::text::FontText::new()));
     let _ = editor.set_blank(new.then_some(WHITE));
     let _ = editor.set_font(Font { family: "Liberation Sans".into(), ..Font::default() });
@@ -898,7 +898,7 @@ fn check_sprays(p: &Picture, sprays: &[Spray]) -> Result<(), String> {
 
 /// `p` as the program writes it to a file: `codec.rs`'s `encode_bytes` writes
 /// every pixel of alpha 0 as 0, whatever its colour.
-fn as_saved(mut p: Picture) -> Picture {
+pub(crate) fn as_saved(mut p: Picture) -> Picture {
     for c in &mut p.pixels {
         if *c >> 24 == 0 {
             *c = 0;

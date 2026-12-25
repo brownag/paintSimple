@@ -674,9 +674,14 @@ impl Session {
 
     /// The window's size in the program's pixels.
     pub fn window_pixels(&self) -> (u32, u32) {
+        self.pixels((self.window.2, self.window.3))
+    }
+
+    /// A size in points in the program's pixels.
+    pub fn pixels(&self, (width, height): (u32, u32)) -> (u32, u32) {
         let (n, d) = self.per_point();
         let px = |points: u32| (points * n + d / 2) / d;
-        (px(self.window.2), px(self.window.3))
+        (px(width), px(height))
     }
 
     /// Where a pixel of the window is in a picture of the output.
@@ -861,6 +866,16 @@ mod tests {
         };
         assert_eq!(find_window(&tree, &by_class).map(|w| w.rect), Some((1, 2, 3, 4)));
         assert!(find_window(&tree, &|n| n["pid"].as_u64() == Some(8)).is_none());
+        // The main window and a dialog of one program are both listed.
+        let two = serde_json::json!({"nodes": [
+            {"id": 5, "shell": "xdg_shell", "pid": 7, "rect": {"x": 0, "y": 0, "width": 9, "height": 9}},
+            {"floating_nodes": [
+                {"id": 6, "shell": "xdg_shell", "pid": 7, "rect": {"x": 1, "y": 1, "width": 3, "height": 3}}
+            ]}
+        ]});
+        let mut all = Vec::new();
+        find_windows(&two, &|n| n["pid"].as_u64() == Some(7), &mut all);
+        assert_eq!(all.iter().map(|w| w.id).collect::<Vec<_>>(), [5, 6]);
     }
 
     #[test]
