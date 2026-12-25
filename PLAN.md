@@ -1,6 +1,6 @@
 # Plan: a native classic Paint for Windows
 
-Status: Win32 milestones 1 to 8 done, cross-platform milestones 1 to 3 done; the latest release on GitHub is 0.1.2 ([CHANGELOG.md](CHANGELOG.md)). The evidence behind each decision is in [research/](research/): [foundations.md](research/foundations.md) (what to start from), [jspaint-map.md](research/jspaint-map.md) (jspaint's code and features, with `file:line` references), [languages.md](research/languages.md) (language and GUI stack, start-up measured on this PC) and [performance.md](research/performance.md) (input, drawing, presentation, measurement).
+Status: Win32 milestones 1 to 8 done, cross-platform milestones 1 to 4 done; the latest release on GitHub is 0.1.2 ([CHANGELOG.md](CHANGELOG.md)). The evidence behind each decision is in [research/](research/): [foundations.md](research/foundations.md) (what to start from), [jspaint-map.md](research/jspaint-map.md) (jspaint's code and features, with `file:line` references), [languages.md](research/languages.md) (language and GUI stack, start-up measured on this PC) and [performance.md](research/performance.md) (input, drawing, presentation, measurement).
 
 ## Goal
 
@@ -177,13 +177,20 @@ Work happens on the `cross-platform` branch; `master` stays the working Win32 pr
    - Opening, saving and the question about unsaved changes come in this milestone already, through the system's own windows (the owner's choice, 2026-12-23); the program's own boxes replace the question in milestone 4. The menu bar is drawn but opens in milestone 4.
    - The Windows program is cross-built on Linux with mingw-w64 (the owner's choice, 2026-12-23).
    - Known limits: on X11 SDL drops the first wheel notch after the pointer enters the window (XInput2 gives no starting value). On Linux a double click on the caption does not maximise, since SDL takes the press. Snap layouts are gone on Windows.
-4. **Menus, dialogs, tool windows, fullscreen.** Done when the driver opens every menu and dialog in all three themes, on Wayland and X11, at scales 1 and 1.8. Decided beforehand (2026-12-24):
+4. **Menus, dialogs, tool windows, fullscreen.** Done when the driver opens every menu and dialog in all three themes, on Wayland and X11, at scales 1 and 1.8. **Status:** done (2026-12-24); the owner has not tried it yet. `tools/driver`'s `menus` and `dialogs` pass on Wayland and X11 at both scales, and with the Windows program under Wine at scale 1. Decided beforehand (2026-12-24):
    - The Text toolbar, History and Thumbnail live inside the main window, drawn over the picture and dragged within it; their places are kept while the program runs (the owner's choice). On Wayland a program cannot place a window of its own, so each would open over the middle of the picture every time.
    - Menus and drop-down lists are SDL popups that never take the keyboard: the main window, or the dialog, keeps it and hands the keys on. They open where asked and reach past the window on Wayland and X11.
    - Dialogs are child windows of their own, placed by the desktop and modal through a nested loop, as the file windows are. The program's own message boxes, with four icons of its own, replace the system's.
    - Fullscreen Image is a mode of the main window, not another window.
    - Cut, Copy, Paste, Copy To, Paste From, Get Colors and Save Colors stay greyed until milestone 5.
    - Extras > Low-Latency Drawing, Add To Explorer and Hide "Edit with Paint" are gone on every system ([portability.md](research/portability.md)), and message boxes make no sound.
+
+   Decided on the way:
+   - An X11 error is reported and the program goes on, where Xlib would end it: SDL's wake-up from another thread could reach a window just closed. A lock now keeps the two apart as well.
+   - The thumbnail is not redrawn during a stroke when drawing it takes over 2 ms; it follows once the stroke ends.
+   - While a field of the Text toolbar has the keyboard, the program's shortcuts still work (Alt, F10, Ctrl+S, zoom), except Ctrl+Z and Ctrl+Y; on `master` they did not.
+   - Known limits: a dialog larger than the screen has its close button off the screen on Wayland (Esc closes it). Under sway a dialog goes back to the middle after a press on the main window. Text typed within a few milliseconds of dragging out a text box can lose its first letter. Not tried on GNOME or KDE; that is milestone 5's run by hand.
+   - The driver opens and closes hundreds of windows, and sway 1.9, which it runs in, has crashed under it, inside its own Wayland library, with no link to paintSimple found: a run that ends with sway gone is run again first.
 5. **Desktop features; first Linux and Windows builds.** Clipboard, drops, input methods, packages. Done when pictures go both ways between paintSimple, GIMP and a browser, and a run by hand passes on GNOME, KDE and Windows; then the branch becomes `master`.
 6. **macOS** (needs a Mac). Done when a window draws and saves, menus and dialogs work by hand on a Retina and an ordinary display, and the bundle opens on a second Mac.
 
