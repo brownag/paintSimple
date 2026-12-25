@@ -133,7 +133,14 @@ fn fit_text(font: HFONT, text: &str, max_w: i32) -> String {
     lines.join("\n")
 }
 
-fn message_parts(title: &str, text: &str, buttons: Buttons, default: Answer, dpi: u32) -> Parts<MessageLogic> {
+fn message_parts(
+    title: &str,
+    text: &str,
+    buttons: Buttons,
+    default: Answer,
+    icon: Icon,
+    dpi: u32,
+) -> Parts<MessageLogic> {
     let labels: &[(u32, Answer, &str)] = match buttons {
         Buttons::Ok => &[(IDOK, Answer::Ok, "OK")],
         Buttons::YesNo | Buttons::YesNoMustChoose => &[(IDYES, Answer::Yes, "&Yes"), (IDNO, Answer::No, "&No")],
@@ -148,7 +155,7 @@ fn message_parts(title: &str, text: &str, buttons: Buttons, default: Answer, dpi
     let (tw, th) = measure_wrapped(font, &text, 360 * s);
     let (tw, th) = ((tw + s - 1) / s + 2, (th + s - 1) / s);
     let margin = 12;
-    // Left of the text is the icon's place, 32 pixels square.
+    // Left of the text is the icon, 32 pixels square.
     let text_x = margin + 32 + 14;
     let body = th.max(32);
     let n = labels.len() as i32;
@@ -156,7 +163,16 @@ fn message_parts(title: &str, text: &str, buttons: Buttons, default: Answer, dpi
     let w = (text_x + tw + margin).max(row + 2 * margin).max(160);
     let by = margin + body + 14;
     let h = by + 23 + margin;
-    let mut controls = vec![Control::wrapped(0, &text, (text_x, margin + (body - th) / 2, tw, th))];
+    let picture = match icon {
+        Icon::Info => &art::ICON_INFORMATION,
+        Icon::Warning => &art::ICON_WARNING,
+        Icon::Error => &art::ICON_ERROR,
+        Icon::Question => &art::ICON_QUESTION,
+    };
+    let mut controls = vec![
+        Control::image(Art::Picture(picture), (margin, margin)),
+        Control::wrapped(0, &text, (text_x, margin + (body - th) / 2, tw, th)),
+    ];
     let x0 = (w - row) / 2;
     for (k, &(id, _, label)) in labels.iter().enumerate() {
         let r = (x0 + k as i32 * 81, by, 75, 23);
@@ -176,9 +192,9 @@ pub fn message_box(
     text: &str,
     buttons: Buttons,
     default: Answer,
-    _icon: Icon,
+    icon: Icon,
 ) -> Answer {
-    show(owner, message_parts(title, text, buttons, default, dpi())).answer
+    show(owner, message_parts(title, text, buttons, default, icon, dpi())).answer
 }
 
 /// jspaint's answer to a field that holds no number, used for any value
@@ -1006,19 +1022,37 @@ mod tests {
             (YesNo, IDCANCEL, Answer::No),
             (YesNoCancel, IDCANCEL, Answer::Cancel),
         ] {
-            let parts = message_parts("t", "?", buttons, Answer::Yes, 96);
+            let parts = message_parts("t", "?", buttons, Answer::Yes, Icon::Question, 96);
             assert!(parts.0.can_close, "{buttons:?}");
             let (mut form, mut l) = open(parts);
             assert!(matches!(click(&mut form, &mut l, id), Action::Close));
             assert_eq!(l.answer, answer, "{buttons:?} {id}");
         }
-        assert!(!message_parts("t", "?", YesNoMustChoose, Answer::Yes, 96).0.can_close);
+        assert!(!message_parts("t", "?", YesNoMustChoose, Answer::Yes, Icon::Question, 96).0.can_close);
+    }
+
+    /// Which drawing means what is for the eye: here only that no two kinds
+    /// of box share one.
+    #[test]
+    fn each_icon_has_its_own_picture() {
+        let picture = |icon| {
+            let (_, controls, ..) = message_parts("t", "?", Buttons::Ok, Answer::Ok, icon, 96);
+            let found = controls.iter().find_map(|c| match c.kind {
+                panel::Kind::Image(Art::Picture(p)) => Some(p),
+                _ => None,
+            });
+            found.expect("a box has its icon")
+        };
+        let all = [Icon::Info, Icon::Warning, Icon::Error, Icon::Question].map(picture);
+        for (i, a) in all.iter().enumerate() {
+            assert!(all[i + 1..].iter().all(|b| !std::ptr::eq(*a, *b)), "icon {i}");
+        }
     }
 
     #[test]
     fn the_default_button_has_the_focus() {
         for (default, id) in [(Answer::Yes, IDYES), (Answer::No, IDNO)] {
-            let (_, controls, focus, _) = message_parts("t", "Replace it?", Buttons::YesNo, default, 96);
+            let (_, controls, focus, _) = message_parts("t", "Replace it?", Buttons::YesNo, default, Icon::Warning, 96);
             assert_eq!(focus, id);
             for c in &controls {
                 let is_default = matches!(c.kind, panel::Kind::Button { default: true });
@@ -1045,7 +1079,7 @@ mod tests {
             let fitted = fit_text(font, &text, 360 * s);
             assert!(fitted.lines().all(|l| draw::measure(font, l, false).0 <= 360 * s));
             assert_eq!(fitted.replace(['\n', ' '], ""), text.replace(' ', ""), "nothing is lost");
-            let (spec, ..) = message_parts("t", &text, Buttons::YesNo, Answer::No, dpi);
+            let (spec, ..) = message_parts("t", &text, Buttons::YesNo, Answer::No, Icon::Warning, dpi);
             assert!(spec.size.0 <= 440 && spec.size.1 <= 340, "{:?}", spec.size);
         }
         let (_, font) = scale_and_font(96);
@@ -1100,6 +1134,13 @@ mod tests {
                 Answer::No,
                 Icon::Warning,
             ),
+            "box-question" => boxed(
+                "paintSimple closed unexpectedly. Recover the picture?",
+                Buttons::YesNoMustChoose,
+                Answer::Yes,
+                Icon::Question,
+            ),
+            "box-info" => boxed("There is nothing to report.", Buttons::Ok, Answer::Ok, Icon::Info),
             "box-save" => boxed("Save changes to untitled?", Buttons::YesNoCancel, Answer::Yes, Icon::Warning),
             "box-path" => boxed(
                 &format!("/home/{}/picture.png could not be opened.", "abcdefghi/".repeat(30).replace('/', "_")),
