@@ -1,11 +1,10 @@
 //! paintSimple: a native, Windows 98-style Paint.
 //!
 //! The program is moving from Win32 to SDL3, for Linux, Windows and macOS.
-//! It opens its window, draws and keeps files; menus are still to come.
+//! It opens its window, draws and keeps files, with its menus, dialogs, tool
+//! windows and fullscreen; the clipboard, dropped files and input methods are
+//! still to come.
 #![windows_subsystem = "windows"]
-// Much of what compiles so far has no caller yet.
-// Remove this in milestone 4.
-#![allow(dead_code)]
 
 mod args;
 mod art;

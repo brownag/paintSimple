@@ -279,6 +279,7 @@ pub fn remove(dir: &Path, id: &str) {
 
 /// At exit: removes this program's copy and stops any write still running
 /// from putting one back.
+#[cfg_attr(test, expect(dead_code, reason = "tests stand in for it, in files::host"))]
 pub fn shut_down(dir: &Path, id: &str) {
     *CLOSING.lock().unwrap_or_else(|e| e.into_inner()) = true;
     for ext in ["png", "txt", "png.tmp"] {

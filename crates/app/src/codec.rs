@@ -379,6 +379,7 @@ pub fn decode_file(path: &Path) -> Result<Decoded, Failure> {
 
 /// Reads an image file's bytes (a clipboard's PNG): `decode_file`
 /// without an extension to fall back on.
+#[cfg_attr(not(test), expect(dead_code, reason = "milestone 5 pastes and drops a PNG"))]
 pub fn decode_bytes(bytes: &[u8]) -> Result<Decoded, String> {
     decode_any(bytes, None).map(finish).map_err(Error::opening)
 }
@@ -386,6 +387,7 @@ pub fn decode_bytes(bytes: &[u8]) -> Result<Decoded, String> {
 /// Reads a file's bytes that came without the file (a browser's dragged
 /// picture), its name's extension the fallback `decode_file` takes from a
 /// path.
+#[expect(dead_code, reason = "milestone 5 takes a browser's dropped picture")]
 pub fn decode_named(bytes: &[u8], name: &str) -> Result<Decoded, Failure> {
     let ext = Path::new(name).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
     decode_any(bytes, ext.as_deref()).map(finish).map_err(Error::failure)
@@ -435,6 +437,7 @@ pub fn encode_file(path: &Path, format: SaveFormat, image: &Pixels) -> Result<()
 }
 
 /// `image` as the bytes of a PNG file, for the clipboard's "PNG".
+#[cfg_attr(not(test), expect(dead_code, reason = "milestone 5 copies as PNG"))]
 pub fn encode_png_bytes(image: &Pixels) -> Result<Vec<u8>, String> {
     encode_bytes(SaveFormat::Png, image)
 }

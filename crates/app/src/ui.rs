@@ -2147,6 +2147,7 @@ fn zoom_step(steps: i32) {
 
 /// The document was replaced (File > New, Open): 100%, unscrolled, and
 /// the title names it.
+#[cfg_attr(test, expect(dead_code, reason = "tests stand in for it, in files::host"))]
 pub(crate) fn document_replaced() {
     leave_bitmap();
     with_app(|a| {
@@ -2311,7 +2312,7 @@ pub(crate) fn run_command(c: Command) {
         | Command::EditColors
         | Command::About => dialog_command(c),
         // Not there yet. Milestone 5: the clipboard, Copy To, Paste From, Get
-        // and Save Colors, and the entries in Windows' Explorer.
+        // and Save Colors.
         Command::Cut
         | Command::Copy
         | Command::Paste

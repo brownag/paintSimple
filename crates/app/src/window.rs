@@ -788,15 +788,6 @@ pub fn memory_mb() -> u64 {
     u64::try_from(unsafe { SDL_GetSystemRAM() }).unwrap_or(0)
 }
 
-pub fn double_click_ms() -> u64 {
-    // SAFETY: a static name; the value is read before any other SDL call.
-    let hint = unsafe {
-        let p = SDL_GetHint(SDL_HINT_MOUSE_DOUBLE_CLICK_TIME);
-        (!p.is_null()).then(|| CStr::from_ptr(p).to_string_lossy().into_owned())
-    };
-    hint.and_then(|s| s.parse().ok()).unwrap_or(500)
-}
-
 /// The clock of the events' `time`.
 pub fn now() -> Duration {
     // SAFETY: no arguments.
@@ -1488,12 +1479,14 @@ fn file_window(
 }
 
 /// The system's Open window; `types` are names and `"*.a;*.b"` patterns.
+#[cfg_attr(test, expect(dead_code, reason = "tests stand in for it, in files::host"))]
 pub fn open_file(title: &str, types: &[(String, String)], folder: Option<&Path>) -> Option<PathBuf> {
     file_window(SDL_FILEDIALOG_OPENFILE, title, types, folder).map(|(p, _)| p)
 }
 
 /// The system's Save window, starting at `path` (a folder, or a folder and a
 /// name). Also returns the type picked, where the system tells.
+#[cfg_attr(test, expect(dead_code, reason = "tests stand in for it, in files::host"))]
 pub fn save_file(title: &str, types: &[(String, String)], path: Option<&Path>) -> Option<(PathBuf, Option<usize>)> {
     file_window(SDL_FILEDIALOG_SAVEFILE, title, types, path)
 }
@@ -1757,7 +1750,6 @@ mod tests {
         assert_eq!(size(), (64, 48));
         assert_eq!(scale(), 1.0);
         assert!(screen_height() > 0 && memory_mb() > 0);
-        assert_eq!(double_click_ms(), 500);
         assert_eq!(placement().size, (64, 48));
 
         let mut px: Vec<u32> = (0..64 * 48).map(|i| 0xFF00_0000 | i).collect();

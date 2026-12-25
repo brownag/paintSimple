@@ -1005,6 +1005,7 @@ fn palette_types() -> Vec<FileType> {
 
 /// Colors > Get Colors' types: every palette file, then each format, then
 /// any file.
+#[cfg_attr(not(test), expect(dead_code, reason = "milestone 5's Get Colors"))]
 fn palette_open_types() -> Vec<FileType> {
     let types = palette_types();
     let mut all: Vec<&str> = types.iter().flat_map(|(_, p)| p.split(';')).collect();
@@ -1019,6 +1020,7 @@ fn palette_open_types() -> Vec<FileType> {
 /// The format Save Colors writes, from the dialog's path and its 1-based
 /// type: the type, if the name's extension is one of its own; else the
 /// format the extension names; else the type.
+#[cfg_attr(not(test), expect(dead_code, reason = "milestone 5's Save Colors"))]
 fn palette_format(path: &Path, type_index: usize) -> palette::Format {
     let chosen = PALETTE_TYPES[type_index.clamp(1, PALETTE_TYPES.len()) - 1];
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();

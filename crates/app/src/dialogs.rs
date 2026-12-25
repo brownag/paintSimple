@@ -34,6 +34,7 @@ pub enum Buttons {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
+    #[cfg_attr(not(test), expect(dead_code, reason = "one of the approved set of four message-box icons (PLAN.md)"))]
     Info,
     Warning,
     Error,
