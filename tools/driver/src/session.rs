@@ -607,14 +607,7 @@ impl Session {
 
     /// Waits for sway to show the window of `app`.
     pub fn wait_for_window(&mut self, app: &Program) -> Result<WindowInfo, String> {
-        let pid = u64::from(app.child.id());
-        // Under Wine the window's process is not the one started here.
-        let wanted = |node: &Value| match &app.wine {
-            Some(windows) => {
-                node["window_properties"]["class"].as_str().is_some_and(|c| c.eq_ignore_ascii_case(&windows.name))
-            }
-            None => node["pid"].as_u64() == Some(pid),
-        };
+        let wanted = wanted_of(app);
         let window = poll("the program's window", || Ok(find_window(&self.ask("get_tree")?, &wanted)))?;
         self.window = window.rect;
         if self.wine {
@@ -630,6 +623,13 @@ impl Session {
             }
         }
         Ok(window)
+    }
+
+    /// Every window of `app` that sway shows.
+    pub fn windows_of(&self, app: &Program) -> Result<Vec<WindowInfo>, String> {
+        let mut all = Vec::new();
+        find_windows(&self.ask("get_tree")?, &wanted_of(app), &mut all);
+        Ok(all)
     }
 
     /// Tells sway to do `command`.
@@ -749,6 +749,18 @@ impl Session {
     }
 }
 
+/// Which nodes of sway's tree are windows of `app`. Under Wine the window's
+/// process is not the one started here.
+fn wanted_of(app: &Program) -> impl Fn(&Value) -> bool {
+    let pid = u64::from(app.child.id());
+    move |node| match &app.wine {
+        Some(windows) => {
+            node["window_properties"]["class"].as_str().is_some_and(|c| c.eq_ignore_ascii_case(&windows.name))
+        }
+        None => node["pid"].as_u64() == Some(pid),
+    }
+}
+
 /// x, y, width and height of a node of sway's tree.
 fn rect(node: &Value) -> Option<(u32, u32, u32, u32)> {
     let r = &node["rect"];
@@ -758,15 +770,23 @@ fn rect(node: &Value) -> Option<(u32, u32, u32, u32)> {
 
 /// The first window that `wanted` takes in the tree under `node`.
 fn find_window(node: &Value, wanted: &dyn Fn(&Value) -> bool) -> Option<WindowInfo> {
+    let mut all = Vec::new();
+    find_windows(node, wanted, &mut all);
+    all.into_iter().next()
+}
+
+/// Every window that `wanted` takes in the tree under `node`.
+fn find_windows(node: &Value, wanted: &dyn Fn(&Value) -> bool, all: &mut Vec<WindowInfo>) {
     if wanted(node)
         && let Some(shell) = node["shell"].as_str()
+        && let (Some(id), Some(rect)) = (node["id"].as_u64(), rect(node))
     {
-        return Some(WindowInfo { id: node["id"].as_u64()?, shell: shell.to_owned(), rect: rect(node)? });
+        all.push(WindowInfo { id, shell: shell.to_owned(), rect });
+        return;
     }
-    ["nodes", "floating_nodes"]
-        .iter()
-        .flat_map(|key| node[*key].as_array().into_iter().flatten())
-        .find_map(|child| find_window(child, wanted))
+    for child in ["nodes", "floating_nodes"].iter().flat_map(|key| node[*key].as_array().into_iter().flatten()) {
+        find_windows(child, wanted, all);
+    }
 }
 
 #[cfg(test)]

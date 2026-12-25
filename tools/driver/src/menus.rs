@@ -12,6 +12,10 @@ use std::time::{Duration, Instant};
 use paint_core::editor::ToolId;
 use serde_json::Value;
 
+pub mod dialogs;
+
+use dialogs::{IDOK, ZOOM_400};
+
 use crate::input::{self, Button, key_for};
 use crate::session::{self, Backend, Program, Session};
 use crate::tools::{self, Counts, Picture, State};
@@ -61,20 +65,6 @@ const COMMANDS: &[&str] = &[
     "E&xtras>&Themes>Classic &Dark",
     "E&xtras>&Themes>&Occult",
     "E&xtras>&Themes>&Blank Image in Theme Color",
-    "E&xtras>A&bout paintSimple",
-];
-
-/// The commands whose window or effect is not there yet: choosing one closes
-/// the menus and changes nothing. Take each out of here as it arrives, and give
-/// it a check of its own in [`Run::command`].
-const NOT_THERE: &[&str] = &[
-    "&View>&Zoom>C&ustom...",
-    "&View>Fullscreen &Image",
-    "&View>&Fullscreen Paint",
-    "&Image>&Flip/Rotate...",
-    "&Image>&Stretch/Skew...",
-    "&Image>&Attributes...",
-    "&Colors>&Edit Colors...",
     "E&xtras>A&bout paintSimple",
 ];
 
@@ -168,6 +158,7 @@ const SETTINGS: &str = "theme=classic-light\nfont=Liberation Sans\ncolor-box-in-
 
 const KEY_ESC: u32 = 1;
 const KEY_T: u32 = 20;
+const KEY_Z: u32 = 44;
 const KEY_ENTER: u32 = 28;
 const KEY_F10: u32 = 68;
 const KEY_UP: u32 = 103;
@@ -246,6 +237,9 @@ struct Run<'a> {
     sent: Counts,
     /// The window pixel the pointer is on.
     pointer: Option<(u32, u32)>,
+    /// A key that opens or closes a dialog is being sent: its release may be
+    /// lost between the two windows.
+    switching: bool,
     /// What this run is, for messages and pictures.
     tag: String,
     out: Option<&'a Path>,
@@ -269,7 +263,11 @@ impl Run<'_> {
         let start = Instant::now();
         loop {
             let state = self.state()?;
-            if state.idle && state.counts.reached(self.sent) {
+            let mut due = self.sent;
+            if self.switching {
+                due.keys = due.keys.saturating_sub(1);
+            }
+            if state.idle && state.counts.reached(due) {
                 self.sent = state.counts;
                 return Ok(state);
             }
@@ -577,13 +575,6 @@ impl Run<'_> {
         if GREYED.contains(&path) {
             return self.greyed(path, how);
         }
-        if NOT_THERE.contains(&path) {
-            let before = self.untouched()?;
-            self.run_item(path, how)?;
-            let after = self.untouched()?;
-            self.expect(after == before, &format!("{path}: nothing changes yet"));
-            return Ok(());
-        }
         let name = path.rsplit('>').next().map(shown).unwrap_or_default();
         match name.as_str() {
             "Undo" => {
@@ -726,6 +717,105 @@ impl Run<'_> {
                 self.until(&format!("{path}: saved.png is open"), |r| {
                     Ok(r.state()?.title.starts_with("saved.png") && r.view()? == marks.stroke)
                 })?;
+            }
+            "Custom..." => {
+                self.open_dialog(path, how)?;
+                if how == How::Mouse {
+                    self.click_control(ZOOM_400)?;
+                    self.click_control(IDOK)?;
+                } else {
+                    self.tap(0, key_for('4').map_or(0, |k| k.0))?;
+                    self.tap_closing(KEY_ENTER)?;
+                }
+                self.dialog_count(path, 0)?;
+                self.until(&format!("{path}: the zoom is 400%"), |r| Ok(r.state()?.zoom == 400))?;
+                self.run_item("&View>&Zoom>&Normal Size", how)?;
+                self.view_becomes(&format!("{path}: 100% again"), &marks.blank, true)?;
+            }
+            "Flip/Rotate..." | "Stretch/Skew..." | "Attributes..." => {
+                if name == "Flip/Rotate..." {
+                    // Something to mirror.
+                    self.stroke()?;
+                }
+                let before = self.view()?;
+                self.open_dialog(path, how)?;
+                // The first field has the focus, its text selected.
+                let (typed, want) = match name.as_str() {
+                    "Stretch/Skew..." => ("50", (200, 300)),
+                    "Attributes..." => ("123", (123, 300)),
+                    _ => ("", (400, 300)),
+                };
+                self.type_text(typed)?;
+                if how == How::Mouse {
+                    self.click_control(IDOK)?;
+                } else {
+                    self.tap_closing(KEY_ENTER)?;
+                }
+                self.dialog_count(path, 0)?;
+                self.until(&format!("{path}: the picture is {want:?}, changed"), |r| {
+                    Ok(r.state()?.image == want && r.view()? != before)
+                })?;
+                self.tap(input::CTRL, KEY_Z)?;
+                if name == "Flip/Rotate..." {
+                    self.tap(input::CTRL, KEY_Z)?;
+                }
+                self.view_becomes(&format!("{path}: undone, the canvas is blank"), &marks.blank, true)?;
+            }
+            "Edit Colors..." => {
+                let colors = self.layout()?["colors"].clone();
+                let before = self.pixels(&colors)?;
+                self.open_dialog(path, how)?;
+                if how == How::Mouse {
+                    self.click_basic(2, 1)?;
+                    self.click_control(IDOK)?;
+                } else {
+                    // The focus is on black's swatch: Enter takes the one
+                    // right of it.
+                    self.tap(0, KEY_RIGHT)?;
+                    self.tap_closing(KEY_ENTER)?;
+                }
+                self.dialog_count(path, 0)?;
+                self.until(&format!("{path}: the colour drawn with changes"), |r| Ok(r.pixels(&colors)? != before))?;
+            }
+            "About paintSimple" => {
+                let before = self.view()?;
+                self.open_dialog(path, how)?;
+                if how == How::Mouse {
+                    self.click_control(IDOK)?;
+                } else {
+                    self.tap_closing(KEY_ENTER)?;
+                }
+                self.dialog_count(path, 0)?;
+                self.view_becomes(&format!("{path}: nothing has changed"), &before, true)?;
+            }
+            "Fullscreen Paint" => {
+                let window = self.layout()?["close"].clone();
+                self.run_item(path, how)?;
+                self.until(&format!("{path}: no caption"), |r| {
+                    Ok(r.state()?.fullscreen && r.layout()?["close"] != window)
+                })?;
+                self.run_item(path, how)?;
+                self.until(&format!("{path}: the caption is back"), |r| {
+                    Ok(!r.state()?.fullscreen && r.layout()?["close"] == window)
+                })?;
+                self.view_becomes(&format!("{path}: the canvas is as before"), &marks.blank, true)?;
+            }
+            "Fullscreen Image" => {
+                let before = self.view()?;
+                self.choose(path, how)?;
+                self.until(&format!("{path}: the picture alone"), |r| {
+                    let state = r.state()?;
+                    Ok(state.bitmap && !state.menus)
+                })?;
+                if how == How::Mouse {
+                    self.button(true)?;
+                    self.button(false)?;
+                } else {
+                    self.tap(0, key_for('a').map_or(0, |k| k.0))?;
+                }
+                self.until(&format!("{path}: left"), |r| Ok(!r.state()?.bitmap))?;
+                self.park()?;
+                self.view_becomes(&format!("{path}: the canvas is as before"), &before, true)?;
             }
             "Exit" => {
                 self.open(path, how)?;
@@ -1087,6 +1177,7 @@ fn part(session: &mut Session, exe: &Path, part: Part, tag: String, out: Option<
         window: window.id,
         sent: Counts::default(),
         pointer: None,
+        switching: false,
         tag,
         out,
         failed: Vec::new(),
@@ -1181,7 +1272,7 @@ mod tests {
             assert!(!COMMANDS[..i].contains(path), "{path} twice");
             assert!(ORDER.contains(path), "{path} is never chosen");
         }
-        for path in ORDER.iter().chain(NOT_THERE).chain(GREYED) {
+        for path in ORDER.iter().chain(GREYED) {
             assert!(COMMANDS.contains(path), "{path} is not in COMMANDS");
         }
         assert_eq!(labels(&[]), TITLES);

@@ -142,7 +142,7 @@ pub(crate) struct Counts {
     pub(crate) buttons: u64,
     wheels: u64,
     pub(crate) keys: u64,
-    chars: u64,
+    pub(crate) chars: u64,
 }
 
 impl Counts {
@@ -160,13 +160,16 @@ pub(crate) struct State {
     pub(crate) idle: bool,
     pub(crate) zoom: u32,
     scroll: (i32, i32),
-    image: (i32, i32),
+    pub(crate) image: (i32, i32),
     tool: usize,
     textbox: bool,
     pub(crate) menus: bool,
     /// The window pixel of the last pointer event the program handled.
-    pointer: Option<(i32, i32)>,
+    pub(crate) pointer: Option<(i32, i32)>,
     pub(crate) title: String,
+    pub(crate) fullscreen: bool,
+    /// Fullscreen Image shows.
+    pub(crate) bitmap: bool,
 }
 
 pub(crate) fn parse_state(line: &str) -> Result<State, String> {
@@ -193,6 +196,8 @@ pub(crate) fn parse_state(line: &str) -> Result<State, String> {
         menus: n("menus")? == 1,
         pointer: v["pointer"][0].as_i64().zip(v["pointer"][1].as_i64()).map(|(x, y)| (x as i32, y as i32)),
         title: v["title"].as_str().unwrap_or_default().to_owned(),
+        fullscreen: n("fullscreen")? == 1,
+        bitmap: !v["bitmap"].is_null(),
     })
 }
 
