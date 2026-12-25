@@ -78,14 +78,6 @@ impl Geometry {
         Self { scale, window, visible, maximized, border, caption, icon, minimize, maximize, close, client }
     }
 
-    fn button(&self, b: Button) -> RECT {
-        match b {
-            Button::Minimize => self.minimize,
-            Button::Maximize => self.maximize,
-            Button::Close => self.close,
-        }
-    }
-
     /// What is at screen point `(x, y)`: an `HT*` value.
     pub fn hit(&self, x: i32, y: i32, hidden: bool) -> u32 {
         if !contains(&self.window, x, y) {
@@ -175,19 +167,6 @@ pub(crate) fn draw_frame(
         ],
     };
     p.caption(&caption, font);
-}
-
-fn button_at(g: &Geometry, x: i32, y: i32) -> Option<Button> {
-    [Button::Minimize, Button::Maximize, Button::Close].into_iter().find(|&b| contains(&g.button(b), x, y))
-}
-
-fn button_for_hit(hit: u32) -> Option<Button> {
-    match hit {
-        HTMINBUTTON => Some(Button::Minimize),
-        HTMAXBUTTON => Some(Button::Maximize),
-        HTCLOSE => Some(Button::Close),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

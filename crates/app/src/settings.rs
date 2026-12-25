@@ -328,6 +328,7 @@ fn remove_recent_folding(list: &mut Vec<PathBuf>, path: &Path, fold: bool) {
 
 /// Whether two paths are written alike, without regard to case on Windows
 /// and macOS.
+#[cfg(test)]
 pub fn same_path(a: &Path, b: &Path) -> bool {
     same_path_folding(a, b, FOLD_CASE)
 }

@@ -14,26 +14,11 @@ pub struct RECT {
     pub bottom: i32,
 }
 
+#[expect(dead_code, reason = "ime::Spot holds one; input methods are milestone 5")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct POINT {
     pub x: i32,
     pub y: i32,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SIZE {
-    pub cx: i32,
-    pub cy: i32,
-}
-
-/// An SDL window ID; 0 is none.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct HWND(pub u32);
-
-impl HWND {
-    pub fn is_invalid(self) -> bool {
-        self.0 == 0
-    }
 }
 
 /// A virtual-key code.
@@ -43,8 +28,6 @@ pub struct VIRTUAL_KEY(pub u16);
 pub const VK_BACK: VIRTUAL_KEY = VIRTUAL_KEY(0x08);
 pub const VK_TAB: VIRTUAL_KEY = VIRTUAL_KEY(0x09);
 pub const VK_RETURN: VIRTUAL_KEY = VIRTUAL_KEY(0x0D);
-pub const VK_SHIFT: VIRTUAL_KEY = VIRTUAL_KEY(0x10);
-pub const VK_CONTROL: VIRTUAL_KEY = VIRTUAL_KEY(0x11);
 pub const VK_MENU: VIRTUAL_KEY = VIRTUAL_KEY(0x12);
 pub const VK_ESCAPE: VIRTUAL_KEY = VIRTUAL_KEY(0x1B);
 pub const VK_SPACE: VIRTUAL_KEY = VIRTUAL_KEY(0x20);
@@ -73,13 +56,6 @@ pub const VK_OEM_6: VIRTUAL_KEY = VIRTUAL_KEY(0xDD);
 /// `DrawText`'s format flags.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DRAW_TEXT_FORMAT(pub u32);
-
-impl DRAW_TEXT_FORMAT {
-    /// Whether every flag of `other` is set.
-    pub fn contains(self, other: Self) -> bool {
-        self.0 & other.0 == other.0
-    }
-}
 
 impl BitOr for DRAW_TEXT_FORMAT {
     type Output = Self;
