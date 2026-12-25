@@ -14,12 +14,14 @@
 //! cargo run --release -- tools --exe <paintSimple> [--backend wayland|x11] [--scale 1|1.8] [--only <scenario>]
 //! cargo run --release -- tools --wine --exe <paintSimple.exe> [--only <scenario>]
 //! cargo run --release -- menus --exe <paintSimple> [--out <folder>] [--backend wayland|x11] [--scale 1|1.8] [--wine]
+//! cargo run --release -- dialogs --exe <paintSimple> [--out <folder>] [--backend wayland|x11] [--scale 1|1.8] [--wine]
 //! cargo test
 //! ```
 //!
-//! `smoke`, `tools` and `menus` without `--backend` or `--scale` run both of
-//! each, side by side. `menus` opens every menu and runs every command by mouse
-//! and by keyboard (`menus.rs`); `--out` keeps its pictures. `tools` draws with every tool through the window and through
+//! Every command without `--backend` or `--scale` runs both of each, side by
+//! side. `menus` opens every menu and runs every command by mouse
+//! and by keyboard (`menus.rs`); `--out` keeps its pictures. `dialogs` drives every dialog, message box, tool
+//! window and fullscreen mode (`menus/dialogs.rs`). `tools` draws with every tool through the window and through
 //! `paint-core` and compares the saved pictures (`tools.rs`). `--wine` runs the
 //! Windows program under Wine, on X11 at scale 1, in a Wine prefix of the
 //! session's own.
@@ -42,16 +44,16 @@ use std::time::Instant;
 
 use session::{Backend, Session};
 
-const USAGE: &str = "usage: driver smoke|tools|menus --exe <paintSimple> [--backend wayland|x11] [--scale S]\n\
+const USAGE: &str = "usage: driver smoke|tools|menus|dialogs --exe <paintSimple> [--backend wayland|x11] [--scale S]\n\
                      smoke: [--size WxH]; tools: [--only <scenario>] [--wine]\n\
-                     menus: [--out <folder>] [--wine]";
+                     menus, dialogs: [--out <folder>] [--wine]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         // Not for people: the process that cleans up after a session.
         Some("reap") if args.len() == 2 => session::reap(Path::new(&args[1])),
-        Some(command @ ("smoke" | "tools" | "menus")) => sessions(command, &args[1..]),
+        Some(command @ ("smoke" | "tools" | "menus" | "dialogs")) => sessions(command, &args[1..]),
         _ => Err(USAGE.into()),
     };
     match result {
@@ -103,7 +105,9 @@ fn options<'a>(command: &str, args: &'a [String]) -> Result<Options<'a>, String>
             }
             "--scale" => scales = vec![value.parse().map_err(|_| USAGE)?],
             "--only" if command == "tools" => only = Some(value.as_str()),
-            "--out" if command == "menus" => out = Some(std::path::absolute(value).map_err(|e| e.to_string())?),
+            "--out" if command == "menus" || command == "dialogs" => {
+                out = Some(std::path::absolute(value).map_err(|e| e.to_string())?)
+            }
             "--size" if command == "smoke" => {
                 let (w, h) = value.split_once('x').ok_or(USAGE)?;
                 size = (w.parse().map_err(|_| USAGE)?, h.parse().map_err(|_| USAGE)?);
@@ -139,8 +143,9 @@ fn sessions(command: &str, args: &[String]) -> Result<(), String> {
             .map(|(backend, scale)| {
                 let (exe, out) = (&exe, out.as_deref());
                 scope.spawn(move || {
-                    if command == "menus" {
-                        let (failed, report) = menus::run(exe, backend, scale, wine, out);
+                    if command == "menus" || command == "dialogs" {
+                        let run = if command == "menus" { menus::run } else { menus::dialogs::run };
+                        let (failed, report) = run(exe, backend, scale, wine, out);
                         print!("{report}");
                         return failed;
                     }
@@ -325,6 +330,8 @@ mod tests {
         assert!(options("menus", &args("--exe a --only x")).is_err());
         assert!(options("menus", &args("--exe a --size 1x1")).is_err());
         assert!(options("tools", &args("--exe a --out b")).is_err());
+        let line = args("--exe a --out b --wine");
+        assert!(options("dialogs", &line).unwrap().out.is_some());
     }
 
     #[test]

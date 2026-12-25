@@ -607,14 +607,7 @@ impl Session {
 
     /// Waits for sway to show the window of `app`.
     pub fn wait_for_window(&mut self, app: &Program) -> Result<WindowInfo, String> {
-        let pid = u64::from(app.child.id());
-        // Under Wine the window's process is not the one started here.
-        let wanted = |node: &Value| match &app.wine {
-            Some(windows) => {
-                node["window_properties"]["class"].as_str().is_some_and(|c| c.eq_ignore_ascii_case(&windows.name))
-            }
-            None => node["pid"].as_u64() == Some(pid),
-        };
+        let wanted = wanted_of(app);
         let window = poll("the program's window", || Ok(find_window(&self.ask("get_tree")?, &wanted)))?;
         self.window = window.rect;
         if self.wine {
@@ -630,6 +623,13 @@ impl Session {
             }
         }
         Ok(window)
+    }
+
+    /// Every window of `app` that sway shows.
+    pub fn windows_of(&self, app: &Program) -> Result<Vec<WindowInfo>, String> {
+        let mut all = Vec::new();
+        find_windows(&self.ask("get_tree")?, &wanted_of(app), &mut all);
+        Ok(all)
     }
 
     /// Tells sway to do `command`.
@@ -674,9 +674,14 @@ impl Session {
 
     /// The window's size in the program's pixels.
     pub fn window_pixels(&self) -> (u32, u32) {
+        self.pixels((self.window.2, self.window.3))
+    }
+
+    /// A size in points in the program's pixels.
+    pub fn pixels(&self, (width, height): (u32, u32)) -> (u32, u32) {
         let (n, d) = self.per_point();
         let px = |points: u32| (points * n + d / 2) / d;
-        (px(self.window.2), px(self.window.3))
+        (px(width), px(height))
     }
 
     /// Where a pixel of the window is in a picture of the output.
@@ -749,6 +754,18 @@ impl Session {
     }
 }
 
+/// Which nodes of sway's tree are windows of `app`. Under Wine the window's
+/// process is not the one started here.
+fn wanted_of(app: &Program) -> impl Fn(&Value) -> bool {
+    let pid = u64::from(app.child.id());
+    move |node| match &app.wine {
+        Some(windows) => {
+            node["window_properties"]["class"].as_str().is_some_and(|c| c.eq_ignore_ascii_case(&windows.name))
+        }
+        None => node["pid"].as_u64() == Some(pid),
+    }
+}
+
 /// x, y, width and height of a node of sway's tree.
 fn rect(node: &Value) -> Option<(u32, u32, u32, u32)> {
     let r = &node["rect"];
@@ -758,15 +775,23 @@ fn rect(node: &Value) -> Option<(u32, u32, u32, u32)> {
 
 /// The first window that `wanted` takes in the tree under `node`.
 fn find_window(node: &Value, wanted: &dyn Fn(&Value) -> bool) -> Option<WindowInfo> {
+    let mut all = Vec::new();
+    find_windows(node, wanted, &mut all);
+    all.into_iter().next()
+}
+
+/// Every window that `wanted` takes in the tree under `node`.
+fn find_windows(node: &Value, wanted: &dyn Fn(&Value) -> bool, all: &mut Vec<WindowInfo>) {
     if wanted(node)
         && let Some(shell) = node["shell"].as_str()
+        && let (Some(id), Some(rect)) = (node["id"].as_u64(), rect(node))
     {
-        return Some(WindowInfo { id: node["id"].as_u64()?, shell: shell.to_owned(), rect: rect(node)? });
+        all.push(WindowInfo { id, shell: shell.to_owned(), rect });
+        return;
     }
-    ["nodes", "floating_nodes"]
-        .iter()
-        .flat_map(|key| node[*key].as_array().into_iter().flatten())
-        .find_map(|child| find_window(child, wanted))
+    for child in ["nodes", "floating_nodes"].iter().flat_map(|key| node[*key].as_array().into_iter().flatten()) {
+        find_windows(child, wanted, all);
+    }
 }
 
 #[cfg(test)]
@@ -841,6 +866,16 @@ mod tests {
         };
         assert_eq!(find_window(&tree, &by_class).map(|w| w.rect), Some((1, 2, 3, 4)));
         assert!(find_window(&tree, &|n| n["pid"].as_u64() == Some(8)).is_none());
+        // The main window and a dialog of one program are both listed.
+        let two = serde_json::json!({"nodes": [
+            {"id": 5, "shell": "xdg_shell", "pid": 7, "rect": {"x": 0, "y": 0, "width": 9, "height": 9}},
+            {"floating_nodes": [
+                {"id": 6, "shell": "xdg_shell", "pid": 7, "rect": {"x": 1, "y": 1, "width": 3, "height": 3}}
+            ]}
+        ]});
+        let mut all = Vec::new();
+        find_windows(&two, &|n| n["pid"].as_u64() == Some(7), &mut all);
+        assert_eq!(all.iter().map(|w| w.id).collect::<Vec<_>>(), [5, 6]);
     }
 
     #[test]
